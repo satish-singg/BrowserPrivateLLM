@@ -1,0 +1,14 @@
+{
+  "steps": 64,
+  "full_logit_rows": 16,
+  "topk": 20,
+  "chat_template": "<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+  "prompts": [
+    { "name": "chat_capital", "chat": true, "text": "What is the capital of France? Answer in one sentence." },
+    { "name": "chat_code", "chat": true, "text": "Write a Python function that returns the n-th Fibonacci number." },
+    { "name": "chat_hindi", "chat": true, "text": "भारत की राजधानी क्या है?" },
+    { "name": "raw_story", "chat": false, "text": "Once upon a time, in a small village by the sea," },
+    { "name": "raw_numbers", "chat": false, "text": "1, 2, 3, 5, 8, 13, 21," },
+    { "name": "raw_single_token", "chat": false, "text": "The" }
+  ]
+}

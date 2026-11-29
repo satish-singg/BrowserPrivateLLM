@@ -1,0 +1,116 @@
+{
+  "format": 1,
+  "hf_endpoint": "https://huggingface.co",
+  "llama_cpp": {
+    "repo": "https://github.com/ggml-org/llama.cpp",
+    "commit": "e18d1b21505423004e48b85403e3c699407e97c1",
+    "licence": "MIT"
+  },
+  "python": {
+    "tokenizers": "0.23.3",
+    "numpy": ">=2.2.6,<3",
+    "pyyaml": ">=5.1",
+    "tqdm": ">=4.27",
+    "requests": ">=2.25"
+  },
+  "models": [
+    {
+      "id": "qwen3-0.6b-q8_0",
+      "enabled": true,
+      "role": "chat",
+      "family": "qwen3",
+      "licence": "Apache-2.0",
+      "provenance": "Quantised by Unsloth from Qwen/Qwen3-0.6B; downloaded unchanged.",
+      "upstream": "Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca",
+      "tokenizer": "qwen3-tokenizer",
+      "files": [
+        {
+          "repo": "unsloth/Qwen3-0.6B-GGUF",
+          "revision": "50968a4468ef4233ed78cd7c3de230dd1d61a56b",
+          "path": "Qwen3-0.6B-Q8_0.gguf",
+          "size": 639447744,
+          "sha256": "e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-0.6b-q4_k_m",
+      "enabled": true,
+      "role": "chat",
+      "family": "qwen3",
+      "licence": "Apache-2.0",
+      "provenance": "Quantised by Unsloth from Qwen/Qwen3-0.6B; downloaded unchanged.",
+      "upstream": "Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca",
+      "tokenizer": "qwen3-tokenizer",
+      "files": [
+        {
+          "repo": "unsloth/Qwen3-0.6B-GGUF",
+          "revision": "50968a4468ef4233ed78cd7c3de230dd1d61a56b",
+          "path": "Qwen3-0.6B-Q4_K_M.gguf",
+          "size": 396705472,
+          "sha256": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-tokenizer",
+      "enabled": true,
+      "role": "tokenizer",
+      "family": "qwen3",
+      "licence": "Apache-2.0",
+      "provenance": "Hugging Face tokenizer files of the upstream model; used as the tokenizer oracle.",
+      "files": [
+        {
+          "repo": "Qwen/Qwen3-0.6B",
+          "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+          "path": "tokenizer.json",
+          "size": 11422654,
+          "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+        },
+        {
+          "repo": "Qwen/Qwen3-0.6B",
+          "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+          "path": "config.json",
+          "size": 726,
+          "sha256": null
+        }
+      ]
+    },
+    {
+      "id": "qwen3-embedding-0.6b-q8_0",
+      "enabled": false,
+      "role": "embedding",
+      "family": "qwen3",
+      "licence": "Apache-2.0",
+      "provenance": "Official GGUF from Qwen; downloaded unchanged.",
+      "tokenizer": "qwen3-tokenizer",
+      "files": [
+        {
+          "repo": "Qwen/Qwen3-Embedding-0.6B-GGUF",
+          "revision": "370f27d7550e0def9b39c1f16d3fbaa13aa67728",
+          "path": "Qwen3-Embedding-0.6B-Q8_0.gguf",
+          "size": 639150592,
+          "sha256": "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-embedding-0.6b-f16",
+      "enabled": false,
+      "role": "embedding",
+      "family": "qwen3",
+      "licence": "Apache-2.0",
+      "provenance": "Official GGUF from Qwen; downloaded unchanged. Unquantised reference for the embedding path.",
+      "tokenizer": "qwen3-tokenizer",
+      "files": [
+        {
+          "repo": "Qwen/Qwen3-Embedding-0.6B-GGUF",
+          "revision": "370f27d7550e0def9b39c1f16d3fbaa13aa67728",
+          "path": "Qwen3-Embedding-0.6B-f16.gguf",
+          "size": 1197629632,
+          "sha256": "421a27e58d165478cc7acb984a688c2aa41404968b0203e7cd743ece44c54340"
+        }
+      ]
+    }
+  ]
+}

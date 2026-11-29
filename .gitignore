@@ -15,3 +15,8 @@ models/
 .DS_Store
 .idea/
 .vscode/
+
+# Generated reference data (scripts/02_build_reference.sh)
+/reference/
+__pycache__/
+*.pyc
