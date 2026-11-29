@@ -8,15 +8,22 @@
 //                spin up to SPIN_MS, then wait on done in slices; re-check fail and the deadline
 //                after every wake-up
 //   worker:      while (gen == seen) wait(gen, seen); seen = gen;
-//                if cancel: skip the work; else compute rows [cut[id], cut[id + 1])
+//                compute rows [cut[id], cut[id + 1]) in tiles of TILE rows; before each tile, stop if
+//                cancel is set; after each tile, progress += 1 (the heartbeat)
 //                on a checked-call error or an exception: fail = code; notify(done)
 //                if (sub(done, 1) == 1) notify(done)
-// Every wait sits in a loop that re-checks its condition, because a wait can return early. A worker
-// that dies without reporting (crash, silent exit, hang) is caught by the job deadline. After any
-// failure the pool is closed: all workers are told to stop, then terminated.
+// Every wait sits in a loop that re-checks its condition, because a wait can return early. The
+// deadline is a stall timeout: it restarts whenever progress moves, so a long job on a slow or busy
+// machine is not mistaken for a dead worker, while a worker that crashes, exits or hangs without
+// reporting stops the heartbeat and is caught. After any failure the pool is closed: all workers are
+// told to stop, then terminated.
+//
+// Cancellation: any thread that shares the memory sets CANCEL (cancelJob below), including while a
+// job runs; workers stop at their next tile boundary and run() returns { cancelled: true }. The
+// output of a cancelled job is incomplete and must be discarded.
 import { Worker } from 'node:worker_threads';
 
-export const CTL = { GEN: 0, DONE: 1, OP: 2, T: 3, TENS: 4, XQ: 5, XS: 6, OUT: 7, FAIL: 8, FAIL_ID: 9, CANCEL: 10, INJ_ID: 11, INJ_MODE: 12, CUTS: 16 };
+export const CTL = { GEN: 0, DONE: 1, OP: 2, T: 3, TENS: 4, XQ: 5, XS: 6, OUT: 7, FAIL: 8, FAIL_ID: 9, CANCEL: 10, INJ_ID: 11, INJ_MODE: 12, TILE: 13, PROGRESS: 14, CUTS: 16 };
 export const CTL_BYTES = 128;                 // 32 Int32 slots: CUTS holds up to 9 cut points
 export const OP = { MATMUL: 1, STOP: 2 };
 export const INJECT = { NONE: 0, THROW_BEFORE_READY: 1, THROW_MID_JOB: 2, EXIT_MID_JOB: 3, HANG_MID_JOB: 4 };
@@ -24,10 +31,14 @@ export const STACK_SIZE = 256 * 1024, GUARD = 4096, PATTERN = 0xA5;
 
 export class PoolError extends Error {}
 
+// Request cancellation of the running (or next) job from any thread: ctl is an Int32Array view of the
+// pool's control block (pool.ctl, or a view built from the same memory and ctlAddr).
+export function cancelJob(ctl) { Atomics.store(ctl, CTL.CANCEL, 1); Atomics.notify(ctl, CTL.GEN); }
+
 export class Pool {
   // mem: shared WebAssembly.Memory; mod: compiled module; region: base address for ctl + stacks
-  constructor(mem, mod, region, { spinMs = 0.2, jobTimeoutMs = 5000 } = {}) {
-    Object.assign(this, { mem, mod, spinMs, jobTimeoutMs, workers: [], closed: false });
+  constructor(mem, mod, region, { spinMs = 0.2, jobTimeoutMs = 5000, tileRows = 256 } = {}) {
+    Object.assign(this, { mem, mod, spinMs, jobTimeoutMs, tileRows, workers: [], closed: false });
     this.ctlAddr = region;
     this.stacks = [];
     let p = region + CTL_BYTES + GUARD;
@@ -55,31 +66,46 @@ export class Pool {
         w.once('exit', (c) => reject(new PoolError(`worker ${id} exited (${c}) before it was ready`)));
       }));
     }
+    let timer;
     try {
-      await Promise.race([Promise.all(ready), new Promise((_, rej) => setTimeout(() => rej(new PoolError('workers not ready in time')), this.jobTimeoutMs))]);
-    } catch (e) { await this.close(); throw e; }
+      await Promise.race([Promise.all(ready), new Promise((_, rej) => { timer = setTimeout(() => rej(new PoolError('workers not ready in time')), this.jobTimeoutMs); })]);
+    } catch (e) { await this.close(); throw e; } finally { clearTimeout(timer); }
     this.spawnMs = performance.now() - t0;
     return this;
   }
 
-  // Run one matmul job over all workers; cuts = T + 1 row boundaries. Throws PoolError on failure
-  // (after closing the pool) or returns normally.
-  run(tensor, xq, xs, out, cuts, { cancel = false } = {}) {
+  // Run one matmul job over all workers. cuts = T + 1 row boundaries covering [0, rows) exactly:
+  // cuts[0] = 0, cuts[T] = rows, non-decreasing integers (empty ranges allowed). Throws RangeError for
+  // an invalid partition (nothing is published), PoolError on a worker failure (after closing the
+  // pool); otherwise returns { cancelled } — true if cancellation stopped the job.
+  run(tensor, rows, xq, xs, out, cuts, { cancel = false } = {}) {
     const c = this.ctl, T = this.T;
     if (this.closed) throw new PoolError('pool is closed');
+    if (!Number.isInteger(rows) || rows < 0) throw new RangeError(`rows must be a non-negative integer, got ${rows}`);
+    if (!Array.isArray(cuts) || cuts.length !== T + 1) throw new RangeError(`need ${T + 1} cut points, got ${cuts && cuts.length}`);
+    for (let i = 0; i <= T; i++) {
+      if (!Number.isInteger(cuts[i]) || cuts[i] < 0 || cuts[i] > rows || (i > 0 && cuts[i] < cuts[i - 1]))
+        throw new RangeError(`cut ${i} = ${cuts[i]} is not an integer in [cut ${i - 1}, ${rows}]`);
+    }
+    if (cuts[0] !== 0 || cuts[T] !== rows) throw new RangeError(`cuts must start at 0 and end at ${rows} so every row is computed`);
     for (let i = 0; i <= T; i++) c[CTL.CUTS + i] = cuts[i];
     c[CTL.OP] = OP.MATMUL; c[CTL.T] = T; c[CTL.TENS] = tensor; c[CTL.XQ] = xq; c[CTL.XS] = xs; c[CTL.OUT] = out;
+    c[CTL.TILE] = this.tileRows;
+    Atomics.store(c, CTL.PROGRESS, 0);
     Atomics.store(c, CTL.CANCEL, cancel ? 1 : 0);
     Atomics.store(c, CTL.DONE, T);
     Atomics.add(c, CTL.GEN, 1);
     Atomics.notify(c, CTL.GEN);
-    const t0 = performance.now(), deadline = t0 + this.jobTimeoutMs;
+    const t0 = performance.now();
+    let lastProgress = 0, lastMove = t0;
     while (Atomics.load(c, CTL.DONE) !== 0 && Atomics.load(c, CTL.FAIL) === 0 && performance.now() - t0 < this.spinMs) { /* short spin */ }
     for (;;) {
       if (Atomics.load(c, CTL.FAIL) !== 0) { const err = `worker ${c[CTL.FAIL_ID]} failed (code ${c[CTL.FAIL]})`; this.closeSync(); throw new PoolError(err); }
       const v = Atomics.load(c, CTL.DONE);
-      if (v === 0) return;
-      if (performance.now() > deadline) { this.closeSync(); throw new PoolError(`job deadline of ${this.jobTimeoutMs} ms passed with ${v} worker(s) unfinished`); }
+      if (v === 0) return { cancelled: Atomics.load(c, CTL.CANCEL) !== 0 };
+      const now = performance.now(), p = Atomics.load(c, CTL.PROGRESS);
+      if (p !== lastProgress) { lastProgress = p; lastMove = now; }
+      if (now - lastMove > this.jobTimeoutMs) { this.closeSync(); throw new PoolError(`no progress for ${this.jobTimeoutMs} ms with ${v} worker(s) unfinished`); }
       Atomics.wait(c, CTL.DONE, v, 50);
     }
   }

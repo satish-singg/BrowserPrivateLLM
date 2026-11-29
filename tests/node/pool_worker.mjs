@@ -30,18 +30,21 @@ try {
     while (Atomics.load(ctl, CTL.GEN) === seen) Atomics.wait(ctl, CTL.GEN, seen);
     seen = Atomics.load(ctl, CTL.GEN);
     if (ctl[CTL.OP] === OP.STOP) break;
-    if (Atomics.load(ctl, CTL.CANCEL) === 0) {
-      const r0 = ctl[CTL.CUTS + id] >>> 0, r1 = ctl[CTL.CUTS + id + 1] >>> 0;
-      const args = [ctl[CTL.TENS] >>> 0, ctl[CTL.XQ] >>> 0, ctl[CTL.XS] >>> 0, ctl[CTL.OUT] >>> 0];
-      if (injected >= INJECT.THROW_MID_JOB) {
-        const mid = r0 + ((r1 - r0) >>> 1);
-        ex.bpl_matmul_q8_0(...args, r0, mid);                     // half the rows, then fail
-        if (injected === INJECT.THROW_MID_JOB) throw new Error('injected failure mid-job');
-        if (injected === INJECT.EXIT_MID_JOB) process.exit(0);    // dies without reporting
-        for (;;) { /* hangs without reporting */ }
-      }
-      const st = ex.bpl_matmul_q8_0(...args, r0, r1);
-      if (st !== 0) fail(st);
+    const r0 = ctl[CTL.CUTS + id] >>> 0, r1 = ctl[CTL.CUTS + id + 1] >>> 0, tile = ctl[CTL.TILE] >>> 0;
+    const args = [ctl[CTL.TENS] >>> 0, ctl[CTL.XQ] >>> 0, ctl[CTL.XS] >>> 0, ctl[CTL.OUT] >>> 0];
+    if (injected >= INJECT.THROW_MID_JOB && Atomics.load(ctl, CTL.CANCEL) === 0) {
+      const mid = r0 + ((r1 - r0) >>> 1);
+      ex.bpl_matmul_q8_0(...args, r0, mid);                     // half the rows, then fail
+      Atomics.add(ctl, CTL.PROGRESS, 1);
+      if (injected === INJECT.THROW_MID_JOB) throw new Error('injected failure mid-job');
+      if (injected === INJECT.EXIT_MID_JOB) process.exit(0);    // dies without reporting
+      for (;;) { /* hangs without reporting */ }
+    }
+    for (let r = r0; r < r1; r += tile) {
+      if (Atomics.load(ctl, CTL.CANCEL) !== 0) break;
+      const st = ex.bpl_matmul_q8_0(...args, r, Math.min(r + tile, r1));
+      if (st !== 0) { fail(st); break; }
+      Atomics.add(ctl, CTL.PROGRESS, 1);
     }
     if (Atomics.sub(ctl, CTL.DONE, 1) === 1) Atomics.notify(ctl, CTL.DONE);
   }
