@@ -6,6 +6,8 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 bpl_log_start 03_build_engine
 ZIG="$(bpl_zig)"
 ZIG_VER="$($ZIG version)"
+ZIG_EXE="$($ZIG env | sed -n 's/.*\.zig_exe = "\(.*\)",/\1/p')"
+ZIG_SHA="$(sha256sum "$ZIG_EXE" | cut -c1-64)"   # identity of the compiler binary, recorded with every build
 mkdir -p "$BPL_BUILD"
 
 KDIR="$BPL_ROOT/engine/kernels"
@@ -31,7 +33,7 @@ for entry in "${BUILDS[@]}"; do
   IFS='|' read -r name vflags mflags <<< "$entry"
   out="$BPL_BUILD/$name.wasm"
   stamp="$(printf '%s\n%s\n%s %s %s\n' "$ZIG_VER" "$SRC_HASH" "$COMMON" "$vflags" "$mflags" | sha256sum | cut -c1-16)"
-  echo "zig $ZIG_VER cc $COMMON $vflags $mflags engine/kernels/q8_0.c" > "$out.flags.new"
+  printf 'zig %s (sha256 %s) cc %s %s %s engine/kernels/q8_0.c\n' "$ZIG_VER" "$ZIG_SHA" "$COMMON" "$vflags" "$mflags" > "$out.flags.new"
   if [[ -f "$out" && -f "$out.stamp" && "$(cat "$out.stamp")" == "$stamp" ]]; then
     mv "$out.flags.new" "$out.flags"
     echo "[03_build_engine] up to date: $name.wasm"

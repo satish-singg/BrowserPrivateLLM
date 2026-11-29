@@ -14,5 +14,10 @@
 #define BPL_E_NEEDS_EXACT_BUILD (-10)  // tensor holds -128 weights; the relaxed-SIMD build cannot run it
 #define BPL_E_OVERRUN           (-11)  // an ingest chunk goes past the end of the tensor
 #define BPL_E_ARENA             (-12)  // no memory arena configured (native builds only)
+#define BPL_E_ALIGN             (-13)  // a pointer is not aligned for the type it holds
+#define BPL_E_BAD_ACTIVATION    (-14)  // quantised activations not from the quantiser: -128, or a scale
+                                       // that is negative, Inf or NaN
+#define BPL_E_SCALE_OVERFLOW    (-15)  // an activation block's scale does not fit in fp16 (|x| > 8.3e6)
+#define BPL_E_FULL              (-16)  // the live-tensor registry is full
 
 #endif

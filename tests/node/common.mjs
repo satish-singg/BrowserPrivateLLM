@@ -60,15 +60,24 @@ export function f16ToF32(h) {
   return s * (1 + m / 1024) * 2 ** (e - 15);
 }
 
-// ggml quantize_row_q8_0 (reference): d = amax/127, q = roundf(x/d), scale stored as fp16.
+// The three quantisers of the pinned ggml (engine/kernels/q8_0.c): d = amax/127 per block, scale stored
+// as fp16; q = round(x * id). REF: id = 1/d, ties away from zero; X86: id = 127/amax, ties to even;
+// ARM: id = 1/d, ties to even. Returns d as the fp16-rounded scale (what the dot product uses).
+export const POLICY = { GGML_REF: 0, GGML_X86: 1, GGML_ARM: 2 };
 const fr = Math.fround;
 const roundAway = (v) => (v < 0 ? -Math.floor(-v + 0.5) : Math.floor(v + 0.5));
-export function quantizeBlockRef(x /* 32 floats */) {
+const roundEven = (v) => { const f = Math.floor(v), r = v - f; return r > 0.5 ? f + 1 : r < 0.5 ? f : (f % 2 === 0 ? f : f + 1); };
+export function quantizeBlockRef(x /* 32 floats */, policy = POLICY.GGML_REF) {
   let amax = 0; for (const v of x) amax = Math.max(amax, Math.abs(fr(v)));
-  const d = fr(amax / 127), id = d !== 0 ? fr(1 / d) : 0;
-  const q = new Int8Array(32);
-  for (let j = 0; j < 32; j++) q[j] = Math.max(-127, Math.min(127, roundAway(fr(fr(x[j]) * id))));
-  return { d, q };
+  const d = fr(amax / 127);
+  const id = policy === POLICY.GGML_X86 ? (amax !== 0 ? fr(127 / amax) : 0) : (d !== 0 ? fr(1 / d) : 0);
+  const h = f32ToF16(d), q = new Int8Array(32);
+  for (let j = 0; j < 32; j++) {
+    const v = fr(fr(x[j]) * id);
+    const r = !Number.isFinite(id) ? 0 : policy === POLICY.GGML_REF ? roundAway(v) : roundEven(v);
+    q[j] = Math.max(-127, Math.min(127, r));
+  }
+  return { d: f16ToF32(h), h, q, dRaw: d };
 }
 
 // Error metrics over a whole output vector. Each element i passes when
@@ -117,6 +126,7 @@ export function finish(name) {
 export const STATUS = {
   0: 'OK', [-2]: 'NONFINITE_SCALE', [-3]: 'BAD_K', [-4]: 'NONFINITE_INPUT', [-5]: 'RANGE', [-6]: 'BOUNDS',
   [-7]: 'ALIAS', [-8]: 'STATE', [-9]: 'PARTIAL_BLOCK', [-10]: 'NEEDS_EXACT_BUILD', [-11]: 'OVERRUN', [-12]: 'ARENA',
+  [-13]: 'ALIGN', [-14]: 'BAD_ACTIVATION', [-15]: 'SCALE_OVERFLOW', [-16]: 'FULL',
 };
 export const LAYOUT = { GGUF: 1, ROWS: 2 };
 export const TSTATE = { UNALLOCATED: 0, INGESTING: 1, READY: 2, INVALID: 3 };

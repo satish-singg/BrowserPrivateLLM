@@ -1,9 +1,9 @@
-// Q8_0 through the checked API in every WebAssembly build: activation quantiser against ggml,
+// Q8_0 through the checked API in every WebAssembly build: the three ggml activation quantisers,
 // matmul on every row against float64, both layouts, four-row groups against single rows, special
 // rows, the relaxed-SIMD probe, and wasm-specific contract checks (memory bounds, growth).
 import {
   loadSingle, ensure, align, rng, f32ToF16, f16ToF32, quantizeBlockRef, compare, bitEqual,
-  check, finish, fmt, RELAXED_SUPPORTED, loadTensor, LAYOUT, STATUS, TSTATE,
+  check, finish, fmt, RELAXED_SUPPORTED, loadTensor, LAYOUT, STATUS, TSTATE, POLICY,
 } from './common.mjs';
 
 const SHAPES = [{ N: 1536, K: 1024 }, { N: 512, K: 3072 }];   // Qwen3-0.6B row lengths: 1024 and 3072
@@ -59,10 +59,15 @@ for (const { N, K } of SHAPES) {
     heap.p = O1 + N * 4; ensure(mem, heap.p + 65536);
     new Float32Array(mem.buffer, XIN, K).set(xin);
 
-    check(ex.bpl_quantize_x_q8_0(XIN, K, XQ, XS) === 0, `${tag}: quantize`);
-    const xq = new Int8Array(mem.buffer, XQ, K), xs = new Float32Array(mem.buffer, XS, nb);
-    check(xq.every((q, i) => q === xqRef[i]) && xs.every((d, i) => Object.is(d, xsRef[i])),
-      `${tag}: quantize matches the ggml reference exactly (incl. .5 boundaries)`);
+    for (const [pname, pol] of Object.entries(POLICY)) {
+      const pq = new Int8Array(K), ps = new Float32Array(nb);
+      for (let b = 0; b < nb; b++) { const { d, q } = quantizeBlockRef(xin.subarray(b * 32, b * 32 + 32), pol); ps[b] = d; pq.set(q, b * 32); }
+      check(ex.bpl_quantize_x_q8_0(XIN, K, XQ, XS, pol) === 0, `${tag}: quantize (${pname})`);
+      const gq = new Int8Array(mem.buffer, XQ, K), gs = new Float32Array(mem.buffer, XS, nb);
+      check(gq.every((q, i) => q === pq[i]) && gs.every((d, i) => Object.is(d, ps[i])),
+        `${tag}: ${pname} quantiser matches its JavaScript port exactly (int8 values, fp16-rounded scales, .5 boundaries)`);
+    }
+    check(ex.bpl_quantize_x_q8_0(XIN, K, XQ, XS, POLICY.GGML_REF) === 0, `${tag}: quantize (GGML_REF) for the matmul`);
 
     check(ex.bpl_matmul_q8_0(ggufT.T, XQ, XS, OG, 0, N) === 0 && ex.bpl_matmul_q8_0(rowsT.T, XQ, XS, OR, 0, N) === 0, `${tag}: checked matmul, both layouts`);
     const outG = new Float32Array(mem.buffer, OG, N), outR = new Float32Array(mem.buffer, OR, N);
@@ -96,12 +101,19 @@ for (const name of builds) {
   const XQ = align(heap.p), XS = align(XQ + 64), X = align(XS + 8);
   ensure(mem, X + 256 + 65536);
   new Float32Array(mem.buffer, X, 64).fill(1.5);
-  check(ex.bpl_quantize_x_q8_0(X, 64, XQ, XS) === 0, 'wasm: quantize');
+  check(ex.bpl_quantize_x_q8_0(X, 64, XQ, XS, 0) === 0, 'wasm: quantize');
   const end = mem.buffer.byteLength;
   check(ex.bpl_matmul_q8_0(T, XQ, XS, end - 8, 0, 4) === -6, `wasm: output past the end of memory refused (${STATUS[-6]})`);
   mem.grow(1);
   check(ex.bpl_matmul_q8_0(T, XQ, XS, end - 8, 0, 4) === 0, 'wasm: the same output accepted after memory.grow (bounds read at each call)');
   check(ex.bpl_matmul_q8_0(T, XQ, XS, 0xFFFFFFF0 | 0, 0, 4) === -6, 'wasm: output pointer near 4 GiB refused without overflow');
+  const hb = ex.__heap_base.value;
+  check(ex.bpl_matmul_q8_0(T, XQ, XS, hb - 64, 0, 4) === -6, 'wasm: output below __heap_base (stack and static data) refused by the default arena');
+  const mem32 = mem.buffer.byteLength;
+  check(ex.bpl_arena_set(hb - 16, 1024n) === -6, 'wasm: arena may not be widened below __heap_base');
+  check(ex.bpl_arena_set(X + 256, BigInt(mem32 - (X + 256))) === 0 && ex.bpl_matmul_q8_0(T, XQ, XS, end, 0, 4) === -8,
+    'wasm: a narrowed arena excludes the region below it (the tensor descriptor is now outside: STATE)');
+  check(ex.bpl_arena_set(hb, BigInt(mem32 - hb)) === 0 && ex.bpl_matmul_q8_0(T, XQ, XS, end, 0, 4) === 0, 'wasm: arena restored');
 }
 
 finish('test_q8_0');

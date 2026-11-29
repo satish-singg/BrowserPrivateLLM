@@ -35,7 +35,7 @@ for (const { N, K, seed, r0, r1, out: native } of cases) {
     const X = align(heap.p), XQ = align(X + K * 4), XS = align(XQ + K), O = align(XS + K / 8);
     heap.p = O + N * 4; ensure(mem, heap.p + 65536);
     new Float32Array(mem.buffer, X, K).set(x);
-    check(ex.bpl_quantize_x_q8_0(X, K, XQ, XS) === 0, `${name} ${N}x${K}: quantize`);
+    check(ex.bpl_quantize_x_q8_0(X, K, XQ, XS, 0) === 0, `${name} ${N}x${K}: quantize`);
     const st = ex.bpl_matmul_q8_0(T, XQ, XS, O, r0, r1);
     const tag = `${name} ${N}x${K}`;
     if (name === 'q8_0_relaxed' && (ex.bpl_tensor_flags(T) & 1)) {
