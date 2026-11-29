@@ -298,6 +298,7 @@ enum { BPL_F_NEG128 = 1u, BPL_F_NEG_SCALE = 2u, BPL_F_SUBNORMAL_SCALE = 4u };
 
 typedef struct {
     u32 magic, state, layout, flags, rows, K;
+    u32 slot, reserved;        // index of this tensor's registry entry
     u64 bytes;                 // size of the tensor's data in its layout
     u64 blocks_total, blocks_done;
     u8 *data;
@@ -319,16 +320,41 @@ static int desc_consistent(const bpl_tensor *t) {
            t->blocks_done <= t->blocks_total && bpl_aligned(t->data, 2) && bpl_in_arena(t->data, t->bytes) &&
            !bpl_overlap(t, sizeof *t, t->data, t->bytes);
 }
+// Registry of live tensors (INGESTING or READY). Each entry is the authoritative record of what init
+// established: descriptor address, data pointer, size, shape, layout, and the flags ingest found. The
+// descriptor lives in ordinary (shared) memory; every checked use requires it to still match its
+// entry, so an overwritten data pointer, shape, layout or cleared NEG128 flag is refused. Init also
+// refuses a descriptor or data range that overlaps any live tensor's descriptor or data, and checks
+// the descriptor before writing a single byte to it.
+#define BPL_MAX_TENSORS 1024
+typedef struct { const bpl_tensor *t; const u8 *data; u64 bytes; u32 rows, K, layout, flags; } bpl_reg_entry;
+static bpl_reg_entry g_reg[BPL_MAX_TENSORS];
+static u32 g_reg_n = 0;
+
+static int bound(const bpl_tensor *t) {          // t matches its registry entry exactly
+    if (t->slot >= g_reg_n) return 0;
+    const bpl_reg_entry *e = &g_reg[t->slot];
+    return e->t == t && e->data == t->data && e->bytes == t->bytes && e->rows == t->rows && e->K == t->K &&
+           e->layout == t->layout && e->flags == t->flags;
+}
+static int reg_live(u32 i) {
+    const bpl_tensor *t = g_reg[i].t;
+    return t && desc_ok(t) && (t->state == BPL_T_INGESTING || t->state == BPL_T_READY) && t->slot == i && bound(t);
+}
 static int tensor_ready(const bpl_tensor *t) {
-    return desc_ok(t) && t->state == BPL_T_READY && desc_consistent(t) && t->blocks_done == t->blocks_total;
+    return desc_ok(t) && t->state == BPL_T_READY && desc_consistent(t) && t->blocks_done == t->blocks_total && bound(t);
 }
 
-// Unknown or unreadable descriptors report UNALLOCATED and no flags.
+// Unknown or unreadable descriptors report UNALLOCATED and no flags; flags come from the registry.
 EXPORT(bpl_tensor_state) u32 bpl_tensor_state(const bpl_tensor *t) {
     if (!bpl_arena_ok() || !desc_ok(t)) return BPL_T_UNALLOCATED;
-    return (t->state == BPL_T_READY && !tensor_ready(t)) ? BPL_T_INVALID : t->state;
+    if (t->state == BPL_T_READY && !tensor_ready(t)) return BPL_T_INVALID;
+    if (t->state == BPL_T_INGESTING && !(desc_consistent(t) && bound(t))) return BPL_T_INVALID;
+    return t->state;
 }
-EXPORT(bpl_tensor_flags) u32 bpl_tensor_flags(const bpl_tensor *t) { return bpl_arena_ok() && desc_ok(t) ? t->flags : 0; }
+EXPORT(bpl_tensor_flags) u32 bpl_tensor_flags(const bpl_tensor *t) {
+    return bpl_arena_ok() && desc_ok(t) && (t->state == BPL_T_READY || t->state == BPL_T_INGESTING) && bound(t) ? g_reg[t->slot].flags : 0;
+}
 EXPORT(bpl_tensor_bytes_needed)
 u32 bpl_tensor_bytes_needed(u32 rows, u32 K) {   // 0 if invalid or above 4 GiB
     if (!bpl_valid_k(K) || rows == 0) return 0;
@@ -336,27 +362,23 @@ u32 bpl_tensor_bytes_needed(u32 rows, u32 K) {   // 0 if invalid or above 4 GiB
     return b > 0xFFFFFFFFu ? 0 : (u32)b;
 }
 
-// Registry of live tensors (INGESTING or READY), so two tensors can never be given overlapping data
-// or a descriptor inside another tensor's data. Entries whose descriptor was invalidated or reused
-// are dead and their slot is reused.
-#define BPL_MAX_TENSORS 1024
-static struct { const bpl_tensor *t; const u8 *data; u64 bytes; } g_reg[BPL_MAX_TENSORS];
-static u32 g_reg_n = 0;
-static int reg_live(u32 i) {
-    const bpl_tensor *t = g_reg[i].t;
-    return t && desc_ok(t) && (t->state == BPL_T_INGESTING || t->state == BPL_T_READY) &&
-           t->data == g_reg[i].data && t->bytes == g_reg[i].bytes;
-}
-
 // Prepare a tensor of rows x K Q8_0 weights whose data will live at dst (capacity bytes available).
-// t must be 8-byte aligned and dst 2-byte aligned (the Rows layout reads its scales as u16).
+// t must be 8-byte aligned and dst 2-byte aligned (the Rows layout reads its scales as u16). If t
+// overlaps another live tensor's descriptor or data, nothing is written and BPL_E_ALIAS is returned.
 EXPORT(bpl_tensor_init_q8_0)
 i32 bpl_tensor_init_q8_0(bpl_tensor *t, u8 *dst, u32 capacity, u32 rows, u32 K, u32 layout) {
     if (!bpl_arena_ok()) return BPL_E_ARENA;
     if (!bpl_aligned(t, _Alignof(bpl_tensor))) return BPL_E_ALIGN;
     if (!bpl_in_arena(t, sizeof *t)) return BPL_E_BOUNDS;
-    for (u32 i = 0; i < g_reg_n; i++) if (g_reg[i].t == t) g_reg[i].t = 0;   // re-init retires the old entry
-    t->magic = BPL_TENSOR_MAGIC; t->state = BPL_T_INVALID; t->flags = 0; t->data = dst;
+    u32 own = BPL_MAX_TENSORS;                       // this descriptor's current live entry, if any
+    for (u32 i = 0; i < g_reg_n; i++) {
+        if (!reg_live(i)) continue;
+        if (g_reg[i].t == t) { own = i; continue; }
+        if (bpl_overlap(t, sizeof *t, g_reg[i].t, sizeof *t) || bpl_overlap(t, sizeof *t, g_reg[i].data, g_reg[i].bytes))
+            return BPL_E_ALIAS;                      // checked before t is touched
+    }
+    if (own != BPL_MAX_TENSORS) g_reg[own].t = 0;   // re-init retires the old entry
+    t->magic = BPL_TENSOR_MAGIC; t->state = BPL_T_INVALID; t->flags = 0; t->data = dst; t->slot = BPL_MAX_TENSORS; t->reserved = 0;
     t->rows = rows; t->K = K; t->layout = layout; t->blocks_done = 0; t->bytes = 0; t->blocks_total = 0;
     if (!bpl_valid_k(K)) return BPL_E_BAD_K;
     if (rows == 0 || (layout != BPL_LAYOUT_GGUF && layout != BPL_LAYOUT_ROWS)) return BPL_E_RANGE;
@@ -367,14 +389,14 @@ i32 bpl_tensor_init_q8_0(bpl_tensor *t, u8 *dst, u32 capacity, u32 rows, u32 K, 
     u32 slot = g_reg_n;
     for (u32 i = 0; i < g_reg_n; i++) {
         if (!reg_live(i)) { if (slot == g_reg_n) slot = i; continue; }
-        if (bpl_overlap(dst, bytes, g_reg[i].data, g_reg[i].bytes) || bpl_overlap(t, sizeof *t, g_reg[i].data, g_reg[i].bytes) ||
-            bpl_overlap(dst, bytes, g_reg[i].t, sizeof *t))
+        if (bpl_overlap(dst, bytes, g_reg[i].data, g_reg[i].bytes) || bpl_overlap(dst, bytes, g_reg[i].t, sizeof *t))
             return BPL_E_ALIAS;
     }
     if (slot == BPL_MAX_TENSORS) return BPL_E_FULL;
     if (slot == g_reg_n) g_reg_n++;
-    g_reg[slot].t = t; g_reg[slot].data = dst; g_reg[slot].bytes = bytes;
-    t->bytes = bytes; t->blocks_total = (u64)rows * (K / 32);
+    t->bytes = bytes; t->blocks_total = (u64)rows * (K / 32); t->slot = slot;
+    bpl_reg_entry e = { t, dst, bytes, rows, K, layout, 0 };
+    g_reg[slot] = e;
     t->state = BPL_T_INGESTING;
     return BPL_OK;
 }
@@ -384,6 +406,7 @@ EXPORT(bpl_tensor_invalidate)
 i32 bpl_tensor_invalidate(bpl_tensor *t) {
     if (!bpl_arena_ok()) return BPL_E_ARENA;
     if (!desc_ok(t)) return BPL_E_STATE;
+    if (t->slot < g_reg_n && g_reg[t->slot].t == t) g_reg[t->slot].t = 0;
     t->state = BPL_T_INVALID;
     return BPL_OK;
 }
@@ -398,7 +421,7 @@ i32 bpl_tensor_ingest_q8_0(bpl_tensor *t, const u8 *src, u32 nbytes) {
     if (!desc_ok(t) || t->state != BPL_T_INGESTING) return BPL_E_STATE;
     i32 err = BPL_OK;
     u64 nblocks = nbytes / 34;
-    if (!desc_consistent(t)) err = BPL_E_STATE;
+    if (!desc_consistent(t) || !bound(t)) err = BPL_E_STATE;
     else if (nbytes % 34 != 0) err = BPL_E_PARTIAL_BLOCK;
     else if (nblocks > t->blocks_total - t->blocks_done) err = BPL_E_OVERRUN;
     else if (!bpl_in_arena(src, nbytes)) err = BPL_E_BOUNDS;
@@ -440,6 +463,7 @@ i32 bpl_tensor_ingest_q8_0(bpl_tensor *t, const u8 *src, u32 nbytes) {
 #endif
     }
     t->flags = flags;
+    g_reg[t->slot].flags = flags;
     t->blocks_done = idx;
     if (t->blocks_done == t->blocks_total) t->state = BPL_T_READY;
     return BPL_OK;
@@ -447,9 +471,9 @@ i32 bpl_tensor_ingest_q8_0(bpl_tensor *t, const u8 *src, u32 nbytes) {
 
 // Checked matmul: out[r] for r in [r0, r1). out points at element 0 of the full output vector, which
 // must lie in the arena up to element r1 (checked before any pointer arithmetic); only out[r0..r1) is
-// written. xq and xs must come from bpl_quantize_x_q8_0: an int8 of -128, or a negative or non-finite
-// scale, is refused. Every pair of buffers the kernel reads through restrict pointers is checked for
-// overlap. Workers of one job must be given disjoint row ranges.
+// written. xq and xs must come from bpl_quantize_x_q8_0: an int8 of -128, or a scale that is negative,
+// non-finite or not exactly an fp16 value, is refused. Every pair of buffers the kernel reads through
+// restrict pointers is checked for overlap. Workers of one job must be given disjoint row ranges.
 EXPORT(bpl_matmul_q8_0)
 i32 bpl_matmul_q8_0(const bpl_tensor *t, const i8 *xq, const float *xs, float *out, u32 r0, u32 r1) {
     if (!bpl_arena_ok()) return BPL_E_ARENA;
@@ -467,9 +491,12 @@ i32 bpl_matmul_q8_0(const bpl_tensor *t, const i8 *xq, const float *xs, float *o
         bpl_overlap(t, sizeof *t, xq, K) || bpl_overlap(t, sizeof *t, xs, nb * 4))
         return BPL_E_ALIAS;
     for (u32 k = 0; k < K; k++) if (xq[k] == -128) return BPL_E_BAD_ACTIVATION;
-    for (u32 b = 0; b < nb; b++) if (!bpl_is_finite(xs[b]) || xs[b] < 0.f) return BPL_E_BAD_ACTIVATION;
+    for (u32 b = 0; b < nb; b++) {   // a scale the quantiser can produce: finite, >= 0, exactly an fp16 value
+        float v = xs[b];
+        if (!bpl_is_finite(v) || v < 0.f || bpl_fp16_to_f32(bpl_f32_to_fp16(v)) != v) return BPL_E_BAD_ACTIVATION;
+    }
 #ifdef BPL_RELAXED
-    if (t->flags & BPL_F_NEG128) return BPL_E_NEEDS_EXACT_BUILD;
+    if (g_reg[t->slot].flags & BPL_F_NEG128) return BPL_E_NEEDS_EXACT_BUILD;
 #endif
     if (r0 == r1) return BPL_OK;
     if (t->layout == BPL_LAYOUT_GGUF) matmul_q8_0_gguf((const block_q8_0 *)W, xq, xs, out, K, r0, r1);

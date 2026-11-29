@@ -170,6 +170,35 @@ static void contract_tests(void) {
     check(bpl_tensor_state((bpl_tensor *)(arena - 4096)) == BPL_T_UNALLOCATED && bpl_tensor_invalidate((bpl_tensor *)(arena - 4096)) == BPL_E_STATE,
           "state and invalidate refuse a descriptor outside the arena");
 
+    // A finite scale the quantiser cannot produce is refused too.
+    xs[1] = 1e30f;
+    check(bpl_matmul_q8_0(t, xq, xs, out, 0, 2) == BPL_E_BAD_ACTIVATION, "matmul rejects an enormous finite activation scale");
+    xs[1] = 1.0001f;
+    check(bpl_matmul_q8_0(t, xq, xs, out, 0, 2) == BPL_E_BAD_ACTIVATION, "matmul rejects a scale that is not exactly an fp16 value");
+    xs[1] = ks;
+
+    // Descriptor bound to its registry record: mutated data pointer, cleared flag, changed layout.
+    check(bpl_matmul_q8_0(t, xq, xs, out, 0, 2) == BPL_OK, "matmul works before the mutations");
+    { u8 *keepd = t->data; t->data = dst + 1024;
+      check(bpl_matmul_q8_0(t, xq, xs, out, 0, 2) == BPL_E_STATE, "a READY descriptor whose data pointer was moved to another valid region is refused");
+      t->data = keepd; }
+    { u32 kf = t->flags; t->flags = 0;
+      check(bpl_matmul_q8_0(t, xq, xs, out, 0, 2) == BPL_E_STATE && bpl_tensor_flags(t) == 0,
+            "a descriptor whose NEG128 flag was cleared is refused (flags are kept in the registry)");
+      t->flags = kf; }
+    { u32 kl = t->layout; t->layout = BPL_LAYOUT_GGUF;
+      check(bpl_matmul_q8_0(t, xq, xs, out, 0, 2) == BPL_E_STATE, "a descriptor whose layout was changed is refused");
+      t->layout = kl; }
+    check(bpl_matmul_q8_0(t, xq, xs, out, 0, 2) == BPL_OK && bpl_tensor_flags(t) == (BPL_F_NEG128 | BPL_F_NEG_SCALE | BPL_F_SUBNORMAL_SCALE),
+          "the restored descriptor works again and reports its registry flags");
+
+    // A descriptor overlapping a live descriptor is refused before anything is written.
+    { bpl_tensor *t2o = (bpl_tensor *)((u8 *)t + 8);
+      u8 before[sizeof(bpl_tensor)]; memcpy(before, t, sizeof before);
+      check(bpl_tensor_init_q8_0(t2o, dst + 2048, 2048, 1, 32, BPL_LAYOUT_GGUF) == BPL_E_ALIAS && memcmp(before, t, sizeof before) == 0
+            && bpl_tensor_state(t) == BPL_T_READY && bpl_matmul_q8_0(t, xq, xs, out, 0, 2) == BPL_OK,
+            "init on a descriptor overlapping a live one is refused without touching it; the live tensor still works"); }
+
     // Registry: live tensors cannot share memory.
     bpl_tensor *t2 = alloc(sizeof *t2);
     check(bpl_tensor_init_q8_0(t2, dst + 64, 4096, 2, 64, BPL_LAYOUT_GGUF) == BPL_E_ALIAS, "a second tensor overlapping a live tensor's data is refused");

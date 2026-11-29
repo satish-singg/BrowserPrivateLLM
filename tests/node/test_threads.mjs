@@ -16,7 +16,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import { Worker } from 'node:worker_threads';
-import { Pool, PoolError, INJECT, CTL, CTL_BYTES } from './pool.mjs';
+import { Pool, PoolError, INJECT, CTL, CTL_BYTES, cancelJob } from './pool.mjs';
 import { rng, check, finish, fmt, bitEqual, align, ROOT, loadTensor, LAYOUT, makeCase } from './common.mjs';
 
 const BUILD = process.env.BPL_BUILD || 'q8_0_simd_mt', BIG = process.env.BPL_BIG === '1';
@@ -135,7 +135,7 @@ for (const T of [1, 2, 4, 8]) {
       parentPort.postMessage('ready');
       while (Atomics.load(ctl, ${CTL.GEN}) === gen) {}
       while (Atomics.load(ctl, ${CTL.PROGRESS}) < 100) {}
-      Atomics.store(ctl, ${CTL.CANCEL}, 1);`, { eval: true, workerData: { mem, ctlAddr: REGION } });
+      Atomics.store(ctl, ${CTL.CANCEL}, Atomics.load(ctl, ${CTL.GEN}));`, { eval: true, workerData: { mem, ctlAddr: REGION } });
     await new Promise((r) => helper.once('message', r));
     outView().fill(NaN);
     const res = pool.run(rowsT.T, N, XQ, XS, OUT, evenCuts(2));
@@ -148,7 +148,18 @@ for (const T of [1, 2, 4, 8]) {
   outView().fill(NaN);
   const r2 = pool.run(rowsT.T, N, XQ, XS, OUT, evenCuts(2));
   check(!r2.cancelled && bitEqual(outView(), refs.Rows), 'the next job after a cancelled one runs to completion and is correct');
+  cancelJob(pool.ctl, r2.gen);                      // a request for a job that already finished
+  outView().fill(NaN);
+  const r3 = pool.run(rowsT.T, N, XQ, XS, OUT, evenCuts(2));
+  check(!r3.cancelled && bitEqual(outView(), refs.Rows), 'a cancel request for a finished job affects neither that result nor the next job');
   await pool.close();
+}
+
+// Pool options are validated.
+{
+  let refusedOpts = 0;
+  for (const tileRows of [0, -1, 1.5, NaN, Infinity]) { try { new Pool(mem, mod, REGION, { tileRows }); } catch (e) { if (e instanceof RangeError) refusedOpts++; } }
+  check(refusedOpts === 5, `tileRows of 0, -1, 1.5, NaN and Infinity are refused (${refusedOpts}/5)`);
 }
 
 // Failure injection: each must end with an error inside the deadline, then a fresh pool must work.

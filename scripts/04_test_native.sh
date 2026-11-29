@@ -5,14 +5,15 @@
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 bpl_log_start 04_test_native
 ZIG="$(bpl_zig)"
+ZIG_EXE="$($ZIG env | sed -n 's/.*\.zig_exe = "\(.*\)",/\1/p')"
 mkdir -p "$BPL_BUILD"
 
 EXE="$BPL_BUILD/test_kernels_native"
 SRC="$BPL_ROOT/tests/native/test_kernels.c"
 FLAGS="-O2 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -lm"   # no FMA fusion: WebAssembly has none
 TU="$BPL_ROOT/tests/native/test_arena_tu.c"
-STAMP="$(cat "$SRC" "$TU" "$BPL_ROOT"/engine/kernels/*.c "$BPL_ROOT"/engine/kernels/*.h | sha256sum | cut -c1-16)-$($ZIG version)-$(echo "$FLAGS" | sha256sum | cut -c1-8)"
-if [[ -x "$EXE" && -f "$EXE.stamp" && "$(cat "$EXE.stamp")" == "$STAMP" ]]; then
+STAMP="$(cat "$SRC" "$TU" "$BPL_ROOT"/engine/kernels/*.c "$BPL_ROOT"/engine/kernels/*.h | bpl_sha256 | cut -c1-16)-$($ZIG version)-$(bpl_sha256 "$ZIG_EXE" | cut -c1-16)-$(echo "$FLAGS" | bpl_sha256 | cut -c1-8)"
+if [[ -x "$EXE" && -x "$BPL_BUILD/test_arena_tu" && -f "$EXE.stamp" && "$(cat "$EXE.stamp")" == "$STAMP" ]]; then
   echo "[04_test_native] up to date: test_kernels_native"
 else
   # shellcheck disable=SC2086

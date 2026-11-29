@@ -9,7 +9,7 @@
 //                after every wake-up
 //   worker:      while (gen == seen) wait(gen, seen); seen = gen;
 //                compute rows [cut[id], cut[id + 1]) in tiles of TILE rows; before each tile, stop if
-//                cancel is set; after each tile, progress += 1 (the heartbeat)
+//                cancel == gen (and record stopped = gen); after each tile, progress += 1 (the heartbeat)
 //                on a checked-call error or an exception: fail = code; notify(done)
 //                if (sub(done, 1) == 1) notify(done)
 // Every wait sits in a loop that re-checks its condition, because a wait can return early. The
@@ -18,12 +18,15 @@
 // reporting stops the heartbeat and is caught. After any failure the pool is closed: all workers are
 // told to stop, then terminated.
 //
-// Cancellation: any thread that shares the memory sets CANCEL (cancelJob below), including while a
-// job runs; workers stop at their next tile boundary and run() returns { cancelled: true }. The
-// output of a cancelled job is incomplete and must be discarded.
+// Cancellation is tied to a job generation: cancelJob(ctl, gen) from any thread that shares the memory
+// stops job `gen` (by default the job currently published) at the workers' next tile boundary. A
+// request for a job that has already finished, or for an earlier job, affects nothing. run() reports
+// { cancelled: true } only if at least one worker actually skipped work because of the request, so a
+// job that completed every row is never reported as cancelled; the output of a cancelled job is
+// incomplete and must be discarded. To cancel a job before it starts, pass { cancel: true } to run().
 import { Worker } from 'node:worker_threads';
 
-export const CTL = { GEN: 0, DONE: 1, OP: 2, T: 3, TENS: 4, XQ: 5, XS: 6, OUT: 7, FAIL: 8, FAIL_ID: 9, CANCEL: 10, INJ_ID: 11, INJ_MODE: 12, TILE: 13, PROGRESS: 14, CUTS: 16 };
+export const CTL = { GEN: 0, DONE: 1, OP: 2, T: 3, TENS: 4, XQ: 5, XS: 6, OUT: 7, FAIL: 8, FAIL_ID: 9, CANCEL: 10, INJ_ID: 11, INJ_MODE: 12, TILE: 13, PROGRESS: 14, STOPPED: 15, CUTS: 16 };
 export const CTL_BYTES = 128;                 // 32 Int32 slots: CUTS holds up to 9 cut points
 export const OP = { MATMUL: 1, STOP: 2 };
 export const INJECT = { NONE: 0, THROW_BEFORE_READY: 1, THROW_MID_JOB: 2, EXIT_MID_JOB: 3, HANG_MID_JOB: 4 };
@@ -31,13 +34,15 @@ export const STACK_SIZE = 256 * 1024, GUARD = 4096, PATTERN = 0xA5;
 
 export class PoolError extends Error {}
 
-// Request cancellation of the running (or next) job from any thread: ctl is an Int32Array view of the
-// pool's control block (pool.ctl, or a view built from the same memory and ctlAddr).
-export function cancelJob(ctl) { Atomics.store(ctl, CTL.CANCEL, 1); Atomics.notify(ctl, CTL.GEN); }
+// Request cancellation of job `gen` (default: the job currently published) from any thread: ctl is an
+// Int32Array view of the pool's control block (pool.ctl, or a view of the same memory and ctlAddr).
+export function cancelJob(ctl, gen = Atomics.load(ctl, CTL.GEN)) { Atomics.store(ctl, CTL.CANCEL, gen); }
 
 export class Pool {
   // mem: shared WebAssembly.Memory; mod: compiled module; region: base address for ctl + stacks
   constructor(mem, mod, region, { spinMs = 0.2, jobTimeoutMs = 5000, tileRows = 256 } = {}) {
+    if (!Number.isInteger(tileRows) || tileRows < 1 || tileRows > 2 ** 30) throw new RangeError(`tileRows must be a positive integer, got ${tileRows}`);
+    if (!(jobTimeoutMs > 0) || !Number.isFinite(jobTimeoutMs)) throw new RangeError(`jobTimeoutMs must be a positive number, got ${jobTimeoutMs}`);
     Object.assign(this, { mem, mod, spinMs, jobTimeoutMs, tileRows, workers: [], closed: false });
     this.ctlAddr = region;
     this.stacks = [];
@@ -77,7 +82,7 @@ export class Pool {
   // Run one matmul job over all workers. cuts = T + 1 row boundaries covering [0, rows) exactly:
   // cuts[0] = 0, cuts[T] = rows, non-decreasing integers (empty ranges allowed). Throws RangeError for
   // an invalid partition (nothing is published), PoolError on a worker failure (after closing the
-  // pool); otherwise returns { cancelled } — true if cancellation stopped the job.
+  // pool); otherwise returns { cancelled, gen } — cancelled is true only if a worker skipped work.
   run(tensor, rows, xq, xs, out, cuts, { cancel = false } = {}) {
     const c = this.ctl, T = this.T;
     if (this.closed) throw new PoolError('pool is closed');
@@ -92,9 +97,10 @@ export class Pool {
     c[CTL.OP] = OP.MATMUL; c[CTL.T] = T; c[CTL.TENS] = tensor; c[CTL.XQ] = xq; c[CTL.XS] = xs; c[CTL.OUT] = out;
     c[CTL.TILE] = this.tileRows;
     Atomics.store(c, CTL.PROGRESS, 0);
-    Atomics.store(c, CTL.CANCEL, cancel ? 1 : 0);
+    const gen = (Atomics.load(c, CTL.GEN) + 1) | 0;
+    if (cancel) Atomics.store(c, CTL.CANCEL, gen);
     Atomics.store(c, CTL.DONE, T);
-    Atomics.add(c, CTL.GEN, 1);
+    Atomics.store(c, CTL.GEN, gen);
     Atomics.notify(c, CTL.GEN);
     const t0 = performance.now();
     let lastProgress = 0, lastMove = t0;
@@ -102,7 +108,7 @@ export class Pool {
     for (;;) {
       if (Atomics.load(c, CTL.FAIL) !== 0) { const err = `worker ${c[CTL.FAIL_ID]} failed (code ${c[CTL.FAIL]})`; this.closeSync(); throw new PoolError(err); }
       const v = Atomics.load(c, CTL.DONE);
-      if (v === 0) return { cancelled: Atomics.load(c, CTL.CANCEL) !== 0 };
+      if (v === 0) return { cancelled: Atomics.load(c, CTL.STOPPED) === gen, gen };
       const now = performance.now(), p = Atomics.load(c, CTL.PROGRESS);
       if (p !== lastProgress) { lastProgress = p; lastMove = now; }
       if (now - lastMove > this.jobTimeoutMs) { this.closeSync(); throw new PoolError(`no progress for ${this.jobTimeoutMs} ms with ${v} worker(s) unfinished`); }
@@ -114,7 +120,6 @@ export class Pool {
   closeSync() {
     if (this.closed) return;
     this.closed = true;
-    Atomics.store(this.ctl, CTL.CANCEL, 1);
     this.ctl[CTL.OP] = OP.STOP;
     Atomics.add(this.ctl, CTL.GEN, 1);
     Atomics.notify(this.ctl, CTL.GEN);

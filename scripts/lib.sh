@@ -32,6 +32,11 @@ bpl_zig() {
   return 1
 }
 
+# bpl_sha256 [file]: SHA-256 hex digest of a file or of stdin (sha256sum on Linux, shasum on macOS).
+bpl_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@" | cut -c1-64; else shasum -a 256 "$@" | cut -c1-64; fi
+}
+
 bpl_need_node() {
   command -v node >/dev/null 2>&1 || { echo "Node.js 18 or newer is required (node not found). Run: bash $BPL_ROOT/scripts/00_setup.sh" >&2; return 1; }
   local major; major="$(node -p 'process.versions.node.split(".")[0]')"

@@ -32,7 +32,7 @@ try {
     if (ctl[CTL.OP] === OP.STOP) break;
     const r0 = ctl[CTL.CUTS + id] >>> 0, r1 = ctl[CTL.CUTS + id + 1] >>> 0, tile = ctl[CTL.TILE] >>> 0;
     const args = [ctl[CTL.TENS] >>> 0, ctl[CTL.XQ] >>> 0, ctl[CTL.XS] >>> 0, ctl[CTL.OUT] >>> 0];
-    if (injected >= INJECT.THROW_MID_JOB && Atomics.load(ctl, CTL.CANCEL) === 0) {
+    if (injected >= INJECT.THROW_MID_JOB && Atomics.load(ctl, CTL.CANCEL) !== seen) {
       const mid = r0 + ((r1 - r0) >>> 1);
       ex.bpl_matmul_q8_0(...args, r0, mid);                     // half the rows, then fail
       Atomics.add(ctl, CTL.PROGRESS, 1);
@@ -41,7 +41,7 @@ try {
       for (;;) { /* hangs without reporting */ }
     }
     for (let r = r0; r < r1; r += tile) {
-      if (Atomics.load(ctl, CTL.CANCEL) !== 0) break;
+      if (Atomics.load(ctl, CTL.CANCEL) === seen) { Atomics.store(ctl, CTL.STOPPED, seen); break; }
       const st = ex.bpl_matmul_q8_0(...args, r, Math.min(r + tile, r1));
       if (st !== 0) { fail(st); break; }
       Atomics.add(ctl, CTL.PROGRESS, 1);

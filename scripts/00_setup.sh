@@ -28,7 +28,7 @@ else
     # Verify against the SHA-256 that ziglang.org publishes for this exact file before extracting it.
     curl -fsSL -o "$BPL_TOOLS/zig-index.json" "https://ziglang.org/download/index.json"
     WANT="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]][sys.argv[3]]['shasum'])" "$BPL_TOOLS/zig-index.json" "$BPL_ZIG_VERSION" "${TRIPLE}")"
-    GOT="$(sha256sum "$BPL_TOOLS/$TARBALL" | cut -d' ' -f1)"
+    GOT="$(bpl_sha256 "$BPL_TOOLS/$TARBALL")"
     if [[ "$WANT" != "$GOT" ]]; then
       echo "[00_setup] SHA-256 mismatch for $TARBALL: published $WANT, downloaded $GOT. Not extracting."
       mv "$BPL_TOOLS/$TARBALL" "$BPL_TOOLS/$TARBALL.bad"; exit 1
@@ -61,7 +61,7 @@ else
   read -r NSHA NFILE < <(grep -E "  node-v[0-9.]+-$NPLAT\.$NEXT\$" "$BPL_TOOLS/node-SHASUMS256.txt" | head -1)
   [[ -n "${NFILE:-}" ]] || { echo "[00_setup] $NPLAT.$NEXT not listed in $DIST/SHASUMS256.txt"; exit 1; }
   curl -fL -C - -o "$BPL_TOOLS/$NFILE" "$DIST/$NFILE"
-  GOT="$( (sha256sum "$BPL_TOOLS/$NFILE" 2>/dev/null || shasum -a 256 "$BPL_TOOLS/$NFILE") | cut -d' ' -f1)"
+  GOT="$(bpl_sha256 "$BPL_TOOLS/$NFILE")"
   if [[ "$GOT" != "$NSHA" ]]; then
     echo "[00_setup] SHA-256 mismatch for $NFILE: published $NSHA, downloaded $GOT. Not extracting."
     mv "$BPL_TOOLS/$NFILE" "$BPL_TOOLS/$NFILE.bad"; exit 1
