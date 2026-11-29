@@ -77,6 +77,9 @@ for (const { N, K } of SHAPES) {
       `mean abs ${fmt(m.meanAbs, 3)}, cosine ${m.cosine.toFixed(9)})`);
     check(bitEqual(outG, outR), `${tag}: Rows layout output bit-identical to GGUF layout`);
     check(outG[0] === 0, `${tag}: all-zero row gives exactly 0`);
+    const single = new Float32Array(N);
+    for (let r = 0; r < N; r++) { ex.matmul_q8_0_rows(RW, XQ, XS, OG, K, r, r + 1); single[r] = new Float32Array(mem.buffer, OG, N)[r]; }
+    check(bitEqual(single, outR), `${tag}: each row computed alone equals its value in a group of four`);
     check(ex.probe_block_dot() === PROBE_EXPECTED, `${tag}: probe_block_dot = ${PROBE_EXPECTED} (exact integer result)`);
   }
 }
@@ -94,6 +97,8 @@ for (const { N, K } of SHAPES) {
   check(one(0x7e00, 0) === -2, 'repack rejects a NaN scale (error -2)');
   check(one(0x0001, 0) === 0, 'repack accepts a subnormal scale');
   check(one(0x8000, 0) === 0, 'repack accepts a negative-zero scale');
+  check(ex.repack_q8_0_rows(base, base + 256, 1, 48) === -3, 'repack rejects K not a multiple of 32 (error -3)');
+  check(ex.repack_q8_0_rows(base, base + 256, 1, 0) === -3, 'repack rejects K = 0 (error -3)');
   }
 }
 

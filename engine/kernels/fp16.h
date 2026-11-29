@@ -15,13 +15,9 @@ static inline float bpl_fp16_to_f32(u16 h) {
         bits = s | 0x7f800000u | (m << 13);
     } else if (e != 0) {                    // normal
         bits = s | ((e + 112u) << 23) | (m << 13);
-    } else if (m == 0) {                    // signed zero
-        bits = s;
-    } else {                                // subnormal: normalise the mantissa
-        u32 shift = 0;
-        while ((m & 0x400u) == 0) { m <<= 1; shift++; }
-        m &= 0x3ffu;
-        bits = s | ((113u - shift) << 23) | (m << 13);
+    } else {                                // zero or subnormal: m * 2^-24 is exact in binary32
+        union { float f; u32 u; } z = { (float)m * 0x1p-24f };
+        bits = s | z.u;
     }
     union { u32 u; float f; } v = { bits };
     return v.f;

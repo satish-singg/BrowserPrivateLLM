@@ -4,8 +4,8 @@ Each phase closes when its tests pass ([testing.md](testing.md)); there are no d
 
 ## Phases
 
-1. **Q8_0 kernels (done).** Activation quantiser, GGUF repack with validation, scalar / SIMD128 / relaxed matmul, shared-memory threads with the generation-counter barrier. Gate: the Node test suite.
-2. **Reference data.** `01_fetch_models.sh` and `02_build_reference.sh` on a machine that reaches Hugging Face: Qwen3-0.6B GGUF (Q8_0, Q4_K_M), llama.cpp CPU outputs (tokens, logits) for 20 fixed prompts, Hugging Face token IDs for 2,000 strings, sentence-transformers embeddings for a retrieval set, SHA-256 of every file. llm.asm as a second reference needs AVX2, FMA and F16C.
+1. **Q8_0 kernels (done).** Activation quantiser, GGUF repack with validation, scalar / SIMD128 / relaxed matmul with four-row grouping, a native build of the same source, shared-memory threads with the generation-counter barrier. Gate: the native and Node test suites.
+2. **Reference data.** `01_fetch_models.sh` and `02_build_reference.sh` on the JioPC, which reaches Hugging Face and needs no sudo (llama.cpp is built with CMake from pip and `zig cc` as the compiler), reading the model list from `config/models.json`: Qwen3-0.6B GGUF (Q8_0, Q4_K_M), llama.cpp CPU outputs (tokens, logits) for 20 fixed prompts, Hugging Face token IDs for 2,000 strings, sentence-transformers embeddings for a retrieval set, SHA-256 of every file. llm.asm as a second reference needs AVX2, FMA and F16C.
 3. **Native scalar engine on GGUF Q8_0.** GGUF reader with full validation; metadata-driven model configuration (no Qwen3 constants in code); tied-embedding aliasing; the Qwen3 forward pass (RMSNorm, QK-Norm, NeoX RoPE, grouped-query attention, SwiGLU, residuals, fp16 KV cache); greedy sampling. The tokenizer implements the Qwen2 pre-tokenizer exactly, which needs compressed Unicode general-category tables (letters, marks, numbers) so that scripts such as Devanagari split as the reference does. Gate: tokenizer 2,000/2,000; reader matches gguf-py; full-model gates against llama.cpp.
 4. **Same engine as WebAssembly in Node.** Gate: bit-identical to the native build.
 5. **SIMD128 and threads for the whole forward pass.** RMSNorm, softmax, RoPE, SiLU, attention, `expf`; the barrier from phase 1 driving every matmul. Gate: all parity gates; bit-identical across 1, 2, 4, 8 workers.
@@ -15,7 +15,8 @@ Each phase closes when its tests pass ([testing.md](testing.md)); there are no d
 9. **Batched prefill.** Prompt tokens through each matmul in tiles of 8-16. Gate: max relative error <= 1e-5 against token-by-token prefill, 64/64 greedy tokens, at least 2x prefill speed.
 10. **Ask your files.** Text from .txt, .md and code, then PDF text through a local PDF.js worker; chunks of 300-500 tokens with overlap; Qwen3-Embedding-0.6B: queries as `Instruct: {task}\nQuery:{query}`, documents with no instruction, last-token pooling on the final real token, L2 normalisation; whether the sequence ends in `<|endoftext|>` (ID 151643) is matched to the reference tokenizer by the parity test. Each index stores its configuration (model hash, tokenizer hash, instruction version, chunking version, vector precision, normalisation) and is rebuilt when any of them changes. Gate: embedding parity; retrieval recall, page-citation correctness and refusal on unanswerable questions over a fixed question set.
 11. **Saved prompt state, encrypted history, other models.** KV snapshots keyed by engine version, model hash, configuration, tokenizer, positions and cache precision; when history encryption is on, snapshots are encrypted with the same key or not saved. AES-GCM with a fresh random 96-bit nonce per record and versioned PBKDF2 parameters. Other models (for example BHARAT-GPT) run through the metadata-driven configuration and pass the same parity gates.
-12. **Optional.** Qwen3.5 (gated-delta recurrent layers with state snapshots), a Pyodide Python sandbox.
+12. **More models.** Families in the order of [models.md](models.md); each model joins the app only after it passes the same reference gates.
+13. **Optional.** A Pyodide Python sandbox.
 
 ## Sizes and memory (MiB throughout)
 

@@ -1,6 +1,6 @@
 # Kernels
 
-All kernels live in `engine/kernels/q8_0.c` (with `fp16.h`) and compile to five WebAssembly builds from one source.
+All kernels live in `engine/kernels/q8_0.c` (with `fp16.h`) and compile from one source to five WebAssembly builds and a native build for the host CPU.
 
 ## Weight layouts
 
@@ -18,12 +18,17 @@ The Rows layout holds the same bytes regrouped so each row's int8 values are con
 | 0 | Success |
 | -1 | A weight equals -128 (ggml's quantiser never produces it; the kernels rely on |w| <= 127) |
 | -2 | A block scale is Inf or NaN |
+| -3 | K is zero or not a multiple of 32 |
 
 Subnormal and signed-zero scales are accepted. In SIMD builds the repack copies 16 bytes at a time and checks for -128 with `i8x16.eq` + `v128.any_true`.
 
 ## Activation quantisation
 
 `quantize_x_q8_0(x, K, xq, xs)` quantises one activation vector per matmul, exactly as ggml's `quantize_row_q8_0`: per 32-value block, `d = amax / 127`, `q = roundf(x / d)` (round half away from zero, computed exactly without libm), clamped to [-127, 127]. `xs` holds the f32 scales.
+
+## Matmul structure
+
+Both matmuls compute four rows at a time: each activation block is prepared once (loaded, and in the SIMD128 build widened to 16 bits) and reused for the four weight rows, and the remaining rows run one at a time. Every row goes through the same sequence of operations either way, so a row's result does not depend on whether it was computed alone or in a group. All pointer arguments are `restrict`; the kernels require non-overlapping buffers, `r0 <= r1`, and K a positive multiple of 32 (guaranteed by `repack_q8_0_rows`). Offsets are computed in `size_t`.
 
 ## Builds
 
@@ -35,7 +40,9 @@ Subnormal and signed-zero scales are accepted. In SIMD builds the repack copies 
 | `q8_0_simd_mt` | SIMD128 + shared memory | as `q8_0_simd` |
 | `q8_0_relaxed_mt` | relaxed + shared memory | as `q8_0_relaxed` |
 
-Common flags: `--target=wasm32-freestanding -O3 -nostdlib -mbulk-memory`, exports `__heap_base` and `__data_end`, maximum memory 4,294,901,760 bytes (65,535 pages). Single-thread builds export their own memory; shared builds import a shared memory and export `__stack_pointer`. `-mbulk-memory` lets the compiler lower block copies and fills to `memory.copy` / `memory.fill`, so no `memset` or `memcpy` symbol is needed.
+The native build (`scripts/04_test_native.sh`) compiles the same file for the host CPU with `-ffp-contract=off`, which forces the scalar path and stops the compiler fusing multiply and add into FMA, an instruction WebAssembly does not have; the native and WebAssembly scalar builds then give bit-identical outputs. Exports and the shared-memory probe exist only in WebAssembly builds.
+
+Common WebAssembly flags: `--target=wasm32-freestanding -O3 -nostdlib -mbulk-memory`, exports `__heap_base` and `__data_end`, maximum memory 4,294,901,760 bytes (65,535 pages). Single-thread builds export their own memory; shared builds import a shared memory and export `__stack_pointer`. `-mbulk-memory` lets the compiler lower block copies and fills to `memory.copy` / `memory.fill`, so no `memset` or `memcpy` symbol is needed.
 
 ## Relaxed SIMD: guaranteed range
 
@@ -45,7 +52,7 @@ Common flags: `--target=wasm32-freestanding -O3 -nostdlib -mbulk-memory`, export
 
 ## fp16 decoding
 
-`bpl_fp16_to_f32` decodes every binary16 encoding: signed zero, subnormals, normals, infinities and NaN (payload kept). `fp16_to_f32(h)` exports it for tests.
+`bpl_fp16_to_f32` decodes every binary16 encoding: signed zero, subnormals (computed exactly as m x 2^-24), normals, infinities and NaN (payload kept). `fp16_to_f32(h)` exports it for tests.
 
 ## Memory layout and threads
 

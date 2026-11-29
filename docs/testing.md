@@ -2,16 +2,18 @@
 
 Every comparison uses a reference with the same weights, so quantisation error is reported separately and never counted against the engine. Gates are checked on every output element, never on a sample.
 
-## Kernel tests (`scripts/05_test_node.sh`)
+## Kernel tests (`scripts/04_test_native.sh`, `scripts/05_test_node.sh`)
 
 | Test | Reference | Gate |
 | --- | --- | --- |
+| `test_kernels.c` (native) | float64 reference in C | fp16 exhaustive; repack validation incl. K checks; every row of a 1,027 x 1,024 matrix within the per-row bound; each row alone equals its value in a group of four |
+| `test_native_parity.mjs` | Native build output on the same deterministic matrix | WebAssembly scalar build bit-identical to native, both layouts |
 | `test_fp16.mjs` | Independent JavaScript decoder | All 65,536 binary16 encodings exact in every build (NaN checked as NaN; signed zero checked) |
 | `test_q8_0.mjs`: activation quantiser | JavaScript port of ggml `quantize_row_q8_0` | Identical int8 values and f32 scales, including exact .5 rounding boundaries; all values in [-127, 127] |
 | `test_q8_0.mjs`: matmul | float64 dot products of the same quantised values | Every row: `|ref - got| <= 1e-5 * mag`, where `mag` is the row's sum of absolute term values |
-| `test_q8_0.mjs`: layouts | GGUF-layout output of the same build | Rows-layout output bit-identical |
+| `test_q8_0.mjs`: layouts | GGUF-layout output of the same build | Rows-layout output bit-identical; each row computed alone bit-identical to its value in a group of four |
 | `test_q8_0.mjs`: special rows | - | All-zero row gives exactly 0; subnormal-scale and near-maximum-scale rows pass the matmul gate |
-| `test_q8_0.mjs`: repack validation | - | -128 rejected in either half of a block; Inf and NaN scales rejected; subnormal and -0 scales accepted |
+| `test_q8_0.mjs`: repack validation | - | -128 rejected in either half of a block; Inf and NaN scales rejected; K = 0 or not a multiple of 32 rejected; subnormal and -0 scales accepted |
 | `test_q8_0.mjs`: relaxed probe | Exact integer answer | `probe_block_dot() == -20906` in every build |
 | `test_threads.mjs` | Single-thread output on the same memory | All outputs bit-identical at 1, 2, 4 and 8 workers, both layouts, SIMD128 and relaxed builds |
 | `test_threads.mjs`: instantiation | - | Initialised static data not reset by later instances; per-worker stack canaries intact |
