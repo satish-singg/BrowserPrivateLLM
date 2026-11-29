@@ -37,7 +37,9 @@ reference/<model id>/
   single/<prompt>.bin   first prompt with one-token-at-a-time prefill
   kv_f16/<prompt>.bin   first prompt with an f16 KV cache
   deq/<prompt>.npy      float64 Qwen3 forward pass on the dequantized weights: f32 logits for every row
-  deq/<prompt>.json     relative L2, KL, cosine, max difference over std, greedy agreement, top-5 overlap
+  deq/<prompt>_q8emu.npy  the same with llama.cpp's activation quantisation emulated before every matmul
+  deq/<prompt>.json     for both passes: relative L2, KL, cosine, max difference over std, greedy agreement,
+                        top-5 overlap, worst row and its token
   steps/<step>.json     step manifests (inputs, scripts, outputs and their hashes)
   summary.json          model SHA-256, llama.cpp commit, bpl_reference SHA-256, the CPU backend's Q8_0
                         activation quantiser policy, machine and ggml CPU features, package versions,

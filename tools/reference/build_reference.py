@@ -8,7 +8,8 @@ For each model, into reference/<id>/:
   single/<prompt>.bin       same with one-token-at-a-time prefill (the decode-path numerics)
   kv_f16/<prompt>.bin       same as batch with an f16 KV cache, to show what f16 KV changes
   deq/<prompt>.npy          float64 forward pass on dequantized weights, f32 logits for every row
-  deq/<prompt>.json         how far llama.cpp is from the float64 reference
+  deq/<prompt>_q8emu.npy    the same with llama.cpp's activation quantisation emulated
+  deq/<prompt>.json         how far llama.cpp is from both
   summary.json              versions, machine, quantiser policy, prompts, generated text, all metrics
   steps/<step>.json         one manifest per step (see below)
 and, per tokenizer, into reference/tokenizer/<tokenizer id>/:
@@ -21,7 +22,7 @@ Integrity and resumption
     every output file. A step is skipped only when that key is unchanged AND every recorded output still
     exists with its recorded hash; otherwise it runs again.
 Gates
-  * A step that fails a gate (the float64 cross-check bounds, a GGUF inventory problem, a tokenizer
+  * A step that fails a gate (the quantisation-emulating float64 cross-check, a GGUF inventory problem, a tokenizer
     disagreement that is not explained) is recorded, the remaining steps still run, and the script exits
     with status 1 at the end, listing every failure. Failed steps are not stamped, so they run again.
   * Tokenizer policy: the Hugging Face tokenizer is the oracle. A string on which llama.cpp disagrees is
@@ -175,6 +176,7 @@ def main():
         step(sdir, "llama_kv_f16", pinp, [], bins("kv_f16", names[:1]),
              lambda: run(gen + ["--prompts", first, "--out", os.path.join(out, "kv_f16"), "--kv", "f16"]))
 
+        policy = run([a.bin, "policy"]).stdout.strip()
         for n in names:
             bin_n = os.path.join(out, "batch", n + ".bin")
             if not os.path.exists(bin_n):
@@ -182,10 +184,19 @@ def main():
             npy, rj = os.path.join(out, "deq", n + ".npy"), os.path.join(out, "deq", n + ".json")
 
             def deq(bin_n=bin_n, npy=npy, rj=rj, n=n):
-                r = run([py, script("qwen3_numpy.py"), a.llama_dir, path, bin_n, npy, "--report", rj], gate=True)
-                print(f"    {n}: {r.stdout.strip().splitlines()[-1]}")
-            step(sdir, f"float64_reference_{n}", {**minp, "llama_output": sha_file(bin_n)},
-                 [script("qwen3_numpy.py"), script("refbin.py")], [npy, rj], deq)
+                if os.path.exists(rj):
+                    os.remove(rj)
+                try:
+                    run([py, script("qwen3_numpy.py"), a.llama_dir, path, bin_n, npy, "--report", rj, "--policy", policy], gate=True)
+                finally:
+                    if os.path.exists(rj):
+                        rep = json.load(open(rj))
+                        ex, em = rep["exact"], rep["emulated"]
+                        print(f"    {n}: exact rel L2 {ex['max_rel_l2']:.4f} (median {ex['median_rel_l2']:.4f}, worst row {ex['worst_row']}) "
+                              f"cos {ex['min_cosine']:.4f} greedy {ex['greedy_agreement']:.3f} | emulated rel L2 {em['max_rel_l2']:.2e} "
+                              f"cos {em['min_cosine']:.6f} KL {em['max_kl']:.1e} greedy {em['greedy_agreement']:.3f}")
+            step(sdir, f"float64_reference_{n}", {**minp, "llama_output": sha_file(bin_n), "policy": policy},
+                 [script("qwen3_numpy.py"), script("refbin.py")], [npy, npy.removesuffix(".npy") + "_q8emu.npy", rj], deq)
 
         tdir = os.path.join(root, "reference", "tokenizer", tok_id)
         tsdir = os.path.join(tdir, "steps")

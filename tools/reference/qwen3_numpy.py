@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""Float64 Qwen3 forward pass on the dequantized GGUF weights: the reference for the engine's fp32 path.
+"""Float64 Qwen3 forward passes on the dequantized GGUF weights, compared with llama.cpp.
 
-Reads a BPLR file from bpl_reference, runs the same token sequence (prompt plus generated tokens,
-teacher-forced) through the model with float64 activations, writes <name>.npy with float32 logits for
-every row, and reports how far llama.cpp (Q8_0-quantised activations) is from it, per stored full-logit
-row: relative L2 error ||z_llama - z_ref|| / ||z_ref||, KL(P_ref || P_llama) of the softmax at
-temperature 1 (natural log), cosine, max |difference| / std(z_ref); and greedy agreement and top-5
-overlap on every row.
+Two passes over the same token sequence (prompt plus generated tokens, teacher-forced):
+  exact     float64 activations everywhere. Saved as OUT.npy: the reference for the engine's fp32 path.
+  emulated  identical, except that the input of every matmul is first quantised exactly as llama.cpp's
+            CPU backend does for that weight type (Q8_0 blocks of 32 with fp16 scales and the detected
+            rounding policy for Q8_0/Q4_0/Q5_0 weights; Q8_K blocks of 256 for k-quants; fp16 for F16
+            weights). Saved as OUT_q8emu.npy. It isolates activation quantisation from everything else.
+For each pass and each stored full-logit row: relative L2 error ||z_llama - z_ref|| / ||z_ref||,
+KL(P_ref || P_llama) of the softmax at temperature 1 (natural log), cosine, max |difference| / std(z_ref);
+greedy agreement and top-5 overlap on every row; and the worst row with its position.
 
-Exit code 1 if any logit or metric is non-finite, or if the two disagree beyond these sanity bounds:
-relative L2 > 0.25, KL > 0.25, cosine < 0.97, max |diff| / std > 4, greedy agreement < 85 %. The bounds
-are wide on purpose: llama.cpp quantises activations and this reference does not, so they only catch a
-wrong implementation (RoPE variant, head layout, norms, tied head), not quantisation error. The engine's
-own gates (docs/testing.md) compare like with like and are much tighter.
+Gates (exit code 1):
+  * any non-finite logit or metric;
+  * the emulated pass against llama.cpp: relative L2 > 0.05, KL > 0.02, cosine < 0.998, greedy < 95 %.
+    Both sides then compute the same quantised arithmetic, so a failure means one implementation is wrong.
+The exact pass is reported, not gated: its distance to llama.cpp is activation-quantisation error, which
+on real models (outlier activations at the first positions) can be large.
 
-Usage: qwen3_numpy.py LLAMA_CPP_DIR MODEL.gguf REF.bin OUT.npy [--report REPORT.json]
+Usage: qwen3_numpy.py LLAMA_CPP_DIR MODEL.gguf REF.bin OUT.npy [--report REPORT.json] [--policy x86|arm|ggml_ref]
 """
 import argparse, json, os, sys
 
@@ -24,6 +28,7 @@ ap.add_argument("model")
 ap.add_argument("ref")
 ap.add_argument("out")
 ap.add_argument("--report")
+ap.add_argument("--policy", default="ggml_ref", choices=["ggml_ref", "x86", "arm"])
 a = ap.parse_args()
 sys.path.insert(0, f"{a.llama_dir}/gguf-py")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -65,36 +70,102 @@ ref = read_bplr(a.ref)
 seq = np.concatenate([ref["prompt"], ref["gen"][:-1]]).astype(np.int64)
 n = len(seq)
 pos = np.arange(n, dtype=np.float64)
-x = w("token_embd.weight", np.float32)[seq].astype(np.float64)
-mask = np.triu(np.full((n, n), -np.inf), 1)
-for i in range(L):
-    p = f"blk.{i}."
-    h = rms(x, w(p + "attn_norm.weight"))
-    q = (h @ w(p + "attn_q.weight").T).reshape(n, NH, HD)
-    k = (h @ w(p + "attn_k.weight").T).reshape(n, NKV, HD)
-    v = (h @ w(p + "attn_v.weight").T).reshape(n, NKV, HD)
-    if p + "attn_q_norm.weight" in T:
-        q, k = rms(q, w(p + "attn_q_norm.weight")), rms(k, w(p + "attn_k_norm.weight"))
-    q, k = rope(q, pos), rope(k, pos)
-    g = NH // NKV
-    att = np.empty((n, NH, HD))
-    for hh in range(NH):
-        s = q[:, hh] @ k[:, hh // g].T / np.sqrt(HD) + mask
-        s = np.exp(s - s.max(axis=1, keepdims=True))
-        att[:, hh] = (s / s.sum(axis=1, keepdims=True)) @ v[:, hh // g]
-    x = x + att.reshape(n, NH * HD) @ w(p + "attn_output.weight").T
-    h = rms(x, w(p + "ffn_norm.weight"))
-    gt, up = h @ w(p + "ffn_gate.weight").T, h @ w(p + "ffn_up.weight").T
-    x = x + (gt / (1 + np.exp(-gt)) * up) @ w(p + "ffn_down.weight").T
-x = rms(x, w("output_norm.weight"))
-head = T["output.weight"] if "output.weight" in T else T["token_embd.weight"]
-V = int(head.shape[1])
-logits = np.empty((n, V), np.float32)
-CH = 16384
-for r0 in range(0, V, CH):
-    rows = gguf.quants.dequantize(head.data[r0:r0 + CH], head.tensor_type).astype(np.float64)
-    logits[:, r0:r0 + CH] = (x @ rows.T).astype(np.float32)
+f32 = np.float32
+QT = gguf.GGMLQuantizationType
+
+
+def fp16r(v):
+    return v.astype(np.float16).astype(f32)
+
+
+def act_q8_0(h):          # ggml Q8_0 activation blocks, scale stored as fp16
+    x = h.astype(f32).reshape(h.shape[0], -1, 32)
+    amax = np.abs(x).max(axis=2, keepdims=True)
+    d = (amax / f32(127)).astype(f32)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if a.policy == "x86":
+            iden = np.where(amax != 0, f32(127) / amax, f32(0)).astype(f32)
+        else:
+            iden = np.where(d != 0, f32(1) / d, f32(0)).astype(f32)
+    v = (x * iden).astype(f32)
+    q = np.where(v < 0, -np.floor(-v + 0.5), np.floor(v + 0.5)) if a.policy == "ggml_ref" else np.rint(v)
+    q = np.clip(np.nan_to_num(q), -127, 127)
+    return (q * fp16r(d)).reshape(h.shape).astype(np.float64)
+
+
+def act_q8_k(h):          # ggml quantize_row_q8_K_ref: blocks of 256, f32 scale from the signed maximum
+    x = h.astype(f32).reshape(h.shape[0], -1, 256)
+    idx = np.abs(x).argmax(axis=2)[..., None]
+    mx = np.take_along_axis(x, idx, axis=2)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        isc = np.where(mx != 0, f32(-127) / mx, f32(0)).astype(f32)
+        d = np.where(isc != 0, f32(1) / isc, f32(0)).astype(f32)
+    q = np.minimum(127, np.rint((isc * x).astype(f32)))
+    return (q * d).reshape(h.shape).astype(np.float64)
+
+
+VEC_DOT = {QT.Q8_0: act_q8_0, QT.Q4_0: act_q8_0, QT.Q5_0: act_q8_0, QT.Q4_1: act_q8_0, QT.Q5_1: act_q8_0,
+           QT.Q2_K: act_q8_k, QT.Q3_K: act_q8_k, QT.Q4_K: act_q8_k, QT.Q5_K: act_q8_k, QT.Q6_K: act_q8_k,
+           QT.F16: lambda h: h.astype(np.float16).astype(np.float64), QT.F32: lambda h: h.astype(f32).astype(np.float64)}
+CACHE = {}
+
+
+def wcached(name):
+    if name not in CACHE:
+        CACHE[name] = w(name)
+    return CACHE[name]
+
+
+def forward(emulate):
+    def mm(h, name):
+        if emulate:
+            fn = VEC_DOT.get(T[name].tensor_type)
+            if fn is None:
+                raise SystemExit(f"no activation emulation for {T[name].tensor_type.name} ({name})")
+            h = fn(h)
+        return h @ wcached(name).T
+
+    x = w("token_embd.weight", np.float32)[seq].astype(np.float64)
+    mask = np.triu(np.full((n, n), -np.inf), 1)
+    for i in range(L):
+        p = f"blk.{i}."
+        h = rms(x, w(p + "attn_norm.weight"))
+        q = mm(h, p + "attn_q.weight").reshape(n, NH, HD)
+        k = mm(h, p + "attn_k.weight").reshape(n, NKV, HD)
+        v = mm(h, p + "attn_v.weight").reshape(n, NKV, HD)
+        if p + "attn_q_norm.weight" in T:
+            q, k = rms(q, w(p + "attn_q_norm.weight")), rms(k, w(p + "attn_k_norm.weight"))
+        q, k = rope(q, pos), rope(k, pos)
+        g = NH // NKV
+        att = np.empty((n, NH, HD))
+        for hh in range(NH):
+            s_ = q[:, hh] @ k[:, hh // g].T / np.sqrt(HD) + mask
+            s_ = np.exp(s_ - s_.max(axis=1, keepdims=True))
+            att[:, hh] = (s_ / s_.sum(axis=1, keepdims=True)) @ v[:, hh // g]
+        x = x + mm(att.reshape(n, NH * HD), p + "attn_output.weight")
+        h = rms(x, w(p + "ffn_norm.weight"))
+        gt, up = mm(h, p + "ffn_gate.weight"), mm(h, p + "ffn_up.weight")
+        x = x + mm(gt / (1 + np.exp(-gt)) * up, p + "ffn_down.weight")
+        for name in list(CACHE):
+            if name.startswith(p):
+                del CACHE[name]
+    x = rms(x, w("output_norm.weight"))
+    head = T["output.weight"] if "output.weight" in T else T["token_embd.weight"]
+    if emulate:
+        x = VEC_DOT[head.tensor_type](x)
+    V = int(head.shape[1])
+    out = np.empty((n, V), np.float32)
+    CH = 16384
+    for r0 in range(0, V, CH):
+        rows = gguf.quants.dequantize(head.data[r0:r0 + CH], head.tensor_type).astype(np.float64)
+        out[:, r0:r0 + CH] = (x @ rows.T).astype(np.float32)
+    return out
+
+
+logits = forward(False)
+logits_emu = forward(True)
 np.save(a.out, logits)
+np.save(a.out.removesuffix(".npy") + "_q8emu.npy", logits_emu)
 
 # Compare with llama.cpp: full rows where stored, greedy choice and top 5 on every row.
 def bad(msg):
@@ -102,38 +173,46 @@ def bad(msg):
     raise SystemExit(1)
 
 
-if not np.isfinite(logits).all():
-    bad("non-finite logits in the float64 reference")
-full = ref["full"].astype(np.float64)
-if not np.isfinite(full).all():
-    bad("non-finite logits in the llama.cpp output")
-mine = logits[: len(full)].astype(np.float64)
-
-
 def softmax_log(z):
     z = z - z.max(axis=1, keepdims=True)
     return z - np.log(np.exp(z).sum(axis=1, keepdims=True))
 
 
-ref_norm = np.linalg.norm(mine, axis=1)
-rel_l2 = np.linalg.norm(full - mine, axis=1) / np.maximum(ref_norm, 1e-30)
-lp, lq = softmax_log(mine), softmax_log(full)
-kl = (np.exp(lp) * (lp - lq)).sum(axis=1)
-cos = (mine * full).sum(1) / np.maximum(ref_norm * np.linalg.norm(full, axis=1), 1e-30)
-rel = np.abs(mine - full).max(1) / np.maximum(mine.std(1), 1e-30)
-greedy_ref, greedy_mine = ref["top_ids"][:, 0], logits.argmax(1)
-agree = float((greedy_ref == greedy_mine).mean())
-top5 = float(np.mean([len(set(ref["top_ids"][i, :5]) & set(np.argsort(-logits[i])[:5])) / 5 for i in range(n)]))
-rep = {"rows": n, "full_rows": len(full), "max_rel_l2": float(rel_l2.max()), "max_kl": float(kl.max()),
-       "min_cosine": float(cos.min()), "max_abs_diff_over_std": float(rel.max()), "greedy_agreement": agree,
-       "top5_overlap": top5, "tied_head": "output.weight" not in T,
-       "kl_direction": "KL(P_float64_reference || P_llama.cpp), temperature 1, natural log"}
+full = ref["full"].astype(np.float64)
+if not np.isfinite(full).all():
+    bad("non-finite logits in the llama.cpp output")
+
+
+def metrics(lg):
+    if not np.isfinite(lg).all():
+        bad("non-finite logits in the float64 reference")
+    mine = lg[: len(full)].astype(np.float64)
+    ref_norm = np.linalg.norm(mine, axis=1)
+    rel_l2 = np.linalg.norm(full - mine, axis=1) / np.maximum(ref_norm, 1e-30)
+    lp, lq = softmax_log(mine), softmax_log(full)
+    kl = (np.exp(lp) * (lp - lq)).sum(axis=1)
+    cos = (mine * full).sum(1) / np.maximum(ref_norm * np.linalg.norm(full, axis=1), 1e-30)
+    rel = np.abs(mine - full).max(1) / np.maximum(mine.std(1), 1e-30)
+    agree = float((ref["top_ids"][:, 0] == lg.argmax(1)).mean())
+    top5 = float(np.mean([len(set(ref["top_ids"][i, :5]) & set(np.argsort(-lg[i])[:5])) / 5 for i in range(n)]))
+    worst = int(rel_l2.argmax())
+    m = {"max_rel_l2": float(rel_l2.max()), "median_rel_l2": float(np.median(rel_l2)), "max_kl": float(kl.max()),
+         "min_cosine": float(cos.min()), "max_abs_diff_over_std": float(rel.max()), "greedy_agreement": agree, "top5_overlap": top5,
+         "worst_row": worst, "worst_row_token": int(seq[worst]), "rel_l2_first_rows": [round(float(v), 4) for v in rel_l2[:4]]}
+    if not all(np.isfinite(v) for v in (m["max_rel_l2"], m["max_kl"], m["min_cosine"], m["max_abs_diff_over_std"])):
+        bad("a comparison metric is non-finite")
+    return m
+
+
+rep = {"rows": n, "full_rows": len(full), "tied_head": "output.weight" not in T, "activation_policy": a.policy,
+       "kl_direction": "KL(P_float64_reference || P_llama.cpp), temperature 1, natural log",
+       "exact": metrics(logits), "emulated": metrics(logits_emu)}
 print(json.dumps(rep))
 if a.report:
     json.dump(rep, open(a.report, "w"), indent=1)
-if not all(np.isfinite(v) for v in (rep["max_rel_l2"], rep["max_kl"], rep["min_cosine"], rep["max_abs_diff_over_std"])):
-    bad("a comparison metric is non-finite")
-fails = [k for k, ok in [("max_rel_l2", rep["max_rel_l2"] <= 0.25), ("max_kl", rep["max_kl"] <= 0.25), ("min_cosine", rep["min_cosine"] >= 0.97),
-                         ("max_abs_diff_over_std", rep["max_abs_diff_over_std"] <= 4), ("greedy_agreement", agree >= 0.85)] if not ok]
+e = rep["emulated"]
+fails = [k for k, ok in [("max_rel_l2", e["max_rel_l2"] <= 0.05), ("max_kl", e["max_kl"] <= 0.02), ("min_cosine", e["min_cosine"] >= 0.998),
+                         ("greedy_agreement", e["greedy_agreement"] >= 0.95)] if not ok]
 if fails:
-    bad(f"llama.cpp and the float64 reference disagree beyond the sanity bounds: {', '.join(fails)}")
+    bad(f"llama.cpp and the quantisation-emulating float64 reference disagree: {', '.join(fails)} "
+        f"(rel L2 {e['max_rel_l2']:.4f} at row {e['worst_row']}, cosine {e['min_cosine']:.5f})")
