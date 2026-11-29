@@ -1,0 +1,32 @@
+# Every push and pull request: all WebAssembly builds, native kernel tests, native/WebAssembly parity,
+# fp16, checked-API, Q8_0 and worker-pool tests, the offline fetcher test, and the reference pipeline on
+# the synthetic tiny model (pinned llama.cpp build, then the Q8_0 parity test against that ggml).
+# The real-model reference run and the benchmarks need large downloads or quiet machines and are run
+# by hand (scripts/02_build_reference.sh, scripts/07_bench.sh).
+name: tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  kernels:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: bash scripts/00_setup.sh
+      - run: bash scripts/05_test_node.sh
+  reference-tiny:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: bash scripts/00_setup.sh
+      - run: bash scripts/02_build_reference.sh --tiny-only
+      - run: bash scripts/03_build_engine.sh && node tests/node/test_ggml_parity.mjs
