@@ -9,16 +9,40 @@
 // on every use. Qwen3 uses each weight tensor once per generated token, so the break-even point in
 // tokens is (ingest_rows - ingest_gguf) / (call_gguf - call_rows).
 //
+// Weights: synthetic matrices of each shape by default. With BPL_BENCH_MODEL=<model id> (for example
+// qwen3-0.6b-q8_0) the Q8_0 tensors of layer 0 and the token embedding (the tied LM head) are read
+// from models/<id>/ at the offsets in reference/<id>/inventory.json instead, and the model file's
+// SHA-256 is recorded. Activations are synthetic in both cases (real activations need the forward pass).
+// The ingest time is the kernel-level copy and validation only, not the browser download-to-ready path
+// (OPFS reads, staging, hashing, memory growth).
+//
 // Environment: BPL_BENCH_JSON=<path> also writes all results as JSON.
 import fs from 'node:fs';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { loadSingle, ensure, align, fmt, RELAXED_SUPPORTED, makeCase, LAYOUT, ROOT, buildPath } from './common.mjs';
 
-const SHAPES = [
+let SHAPES = [
   { name: 'attn_q', N: 2048, K: 1024 }, { name: 'attn_k / attn_v', N: 1024, K: 1024 }, { name: 'attn_output', N: 1024, K: 2048 },
   { name: 'ffn_gate / ffn_up', N: 3072, K: 1024 }, { name: 'ffn_down', N: 1024, K: 3072 }, { name: 'output (LM head)', N: 151936, K: 1024 },
 ];
+const MODEL = process.env.BPL_BENCH_MODEL || '';
+let modelInfo = null;
+if (MODEL) {
+  const inv = JSON.parse(fs.readFileSync(new URL(`reference/${MODEL}/inventory.json`, ROOT), 'utf8'));
+  const file = new URL(`models/${MODEL}/${inv.file}`, ROOT), tiny = new URL(`reference/${MODEL}/${inv.file}`, ROOT);
+  const gpath = fs.existsSync(file) ? file : tiny;
+  const stamp = new URL(gpath.href + '.verified');
+  modelInfo = { id: MODEL, file: inv.file, sha256: fs.existsSync(stamp) ? fs.readFileSync(stamp, 'utf8').trim().split(/\s+/)[0] : crypto.createHash('sha256').update(fs.readFileSync(gpath)).digest('hex') };
+  const want = ['blk.0.attn_q.weight', 'blk.0.attn_k.weight', 'blk.0.attn_output.weight', 'blk.0.ffn_gate.weight', 'blk.0.ffn_down.weight', 'token_embd.weight'];
+  const fd = fs.openSync(gpath, 'r');
+  SHAPES = inv.tensors.filter((t) => want.includes(t.name) && t.type === 'Q8_0').map((t) => {
+    const buf = Buffer.alloc(t.bytes); fs.readSync(fd, buf, 0, t.bytes, t.offset);
+    return { name: `real ${t.name}`, N: t.shape[1], K: t.shape[0], gguf: new Uint8Array(buf.buffer, buf.byteOffset, t.bytes) };
+  });
+  fs.closeSync(fd);
+  if (!SHAPES.length) throw new Error(`no Q8_0 tensors of interest in reference/${MODEL}/inventory.json`);
+}
 const builds = ['q8_0_scalar', 'q8_0_simd', ...(RELAXED_SUPPORTED ? ['q8_0_relaxed'] : [])];
 const SEED = 4242, WARMUP = 3, OBS = 20, MIN_OBS_MS = 50;
 
@@ -37,7 +61,7 @@ function physicalCores() {
 const env = {
   date: new Date().toISOString(), os: `${os.type()} ${os.release()}`, arch: process.arch, node: process.version, v8: process.versions.v8,
   cpu: os.cpus()[0]?.model, cpu_mhz_reported: os.cpus()[0]?.speed, logical_cpus: os.cpus().length, physical_cores: physicalCores(),
-  seed: SEED, warmup_calls: WARMUP, observations: OBS, min_observation_ms: MIN_OBS_MS,
+  weights: modelInfo ? { source: 'model', ...modelInfo } : { source: 'synthetic', seed: SEED }, seed: SEED, warmup_calls: WARMUP, observations: OBS, min_observation_ms: MIN_OBS_MS,
   builds: Object.fromEntries(builds.map((b) => {
     const bytes = fs.readFileSync(buildPath(b)), flagsFile = new URL(`build/${b}.wasm.flags`, ROOT);
     return [b, { sha256: crypto.createHash('sha256').update(bytes).digest('hex'), flags: fs.existsSync(flagsFile) ? fs.readFileSync(flagsFile, 'utf8').trim() : 'unknown' }];
@@ -63,7 +87,7 @@ const results = [];
 console.log('\nnominal weight-stream throughput, one thread, GB/s: median [p10, p90] (min-max)');
 for (const shape of SHAPES) {
   const { N, K } = shape, nb = K / 32, bytes = N * (K + nb * 2);
-  const { gguf, x } = makeCase(N, K, SEED, false);
+  const syn = makeCase(N, K, SEED, false), gguf = shape.gguf || syn.gguf, x = syn.x;
   for (const name of builds) {
     const { ex, mem } = loadSingle(name);
     let p = align(ex.__heap_base.value);
@@ -84,16 +108,21 @@ for (const shape of SHAPES) {
       }
       ingestMs[lay] = times.sort((a, b) => a - b)[2];
     }
-    if (ex.bpl_quantize_x_q8_0(X, K, XQ, XS)) throw new Error('quantize failed');
+    if (ex.bpl_quantize_x_q8_0(X, K, XQ, XS, 0)) throw new Error('quantize failed');
+    const probe = ex.bpl_matmul_q8_0(T.gguf, XQ, XS, OUT, 0, N);
+    if (probe === -10) { console.log(`${shape.name.padEnd(18)} ${name}: skipped, tensor holds -128 weights (exact builds only)`); continue; }
+    if (probe !== 0) throw new Error(`matmul failed (${probe})`);
     const m = {};
     for (const lay of ['gguf', 'rows']) m[lay] = measure(() => ex.bpl_matmul_q8_0(T[lay], XQ, XS, OUT, 0, N), bytes);
     const callMs = { gguf: bytes / (m.gguf.median * 1e9) * 1000, rows: bytes / (m.rows.median * 1e9) * 1000 };
     const extra = ingestMs.rows - ingestMs.gguf, saving = callMs.gguf - callMs.rows;
     const breakEven = saving > 0 ? Math.max(0, extra) / saving : Infinity;
-    const r = { shape: shape.name, N, K, mib: bytes / 2 ** 20, build: name, gguf: m.gguf, rows: m.rows, ingest_ms: ingestMs, call_ms: callMs, break_even_tokens: breakEven };
+    const r = { shape: shape.name, N, K, mib: bytes / 2 ** 20, build: name, gguf: m.gguf, rows: m.rows, ingest_ms: ingestMs, call_ms: callMs,
+      break_even_tokens: Number.isFinite(breakEven) ? breakEven : null, rows_layout_pays_off: Number.isFinite(breakEven),
+      reason: Number.isFinite(breakEven) ? 'rows layout faster per call' : 'rows layout not faster per call' };
     results.push(r);
     const f = (q) => `${fmt(q.median)} [${fmt(q.p10)}, ${fmt(q.p90)}] (${fmt(q.min)}-${fmt(q.max)})`;
-    console.log(`${shape.name.padEnd(18)} ${String(N).padStart(6)}x${String(K).padEnd(5)} ${name.padEnd(13)} GGUF ${f(m.gguf)} | Rows ${f(m.rows)} | ` +
+    console.log(`${shape.name.padEnd(28)} ${String(N).padStart(6)}x${String(K).padEnd(5)} ${name.padEnd(13)} GGUF ${f(m.gguf)} | Rows ${f(m.rows)} | ` +
       `ingest ${fmt(ingestMs.gguf, 1)}/${fmt(ingestMs.rows, 1)} ms | break-even ${Number.isFinite(breakEven) ? `${fmt(breakEven, 1)} tokens` : 'never (Rows not faster)'}`);
   }
 }
