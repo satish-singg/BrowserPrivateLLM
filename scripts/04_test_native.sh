@@ -10,7 +10,7 @@ mkdir -p "$BPL_BUILD"
 EXE="$BPL_BUILD/test_kernels_native"
 SRC="$BPL_ROOT/tests/native/test_kernels.c"
 FLAGS="-O2 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -lm"   # no FMA fusion: WebAssembly has none
-STAMP="$(cat "$SRC" "$BPL_ROOT"/engine/kernels/q8_0.c "$BPL_ROOT"/engine/kernels/fp16.h | sha256sum | cut -c1-16)-$($ZIG version)-$(echo "$FLAGS" | sha256sum | cut -c1-8)"
+STAMP="$(cat "$SRC" "$BPL_ROOT"/engine/kernels/*.c "$BPL_ROOT"/engine/kernels/*.h | sha256sum | cut -c1-16)-$($ZIG version)-$(echo "$FLAGS" | sha256sum | cut -c1-8)"
 if [[ -x "$EXE" && -f "$EXE.stamp" && "$(cat "$EXE.stamp")" == "$STAMP" ]]; then
   echo "[04_test_native] up to date: test_kernels_native"
 else

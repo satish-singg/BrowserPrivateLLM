@@ -9,9 +9,9 @@ ZIG_VER="$($ZIG version)"
 mkdir -p "$BPL_BUILD"
 
 KDIR="$BPL_ROOT/engine/kernels"
-SRC_HASH="$(cat "$KDIR"/q8_0.c "$KDIR"/fp16.h | sha256sum | cut -c1-16)"
+SRC_HASH="$(cat "$KDIR"/q8_0.c "$KDIR"/fp16.h "$KDIR"/status.h "$KDIR"/arena.h | sha256sum | cut -c1-16)"
 
-COMMON="--target=wasm32-freestanding -O3 -nostdlib -mbulk-memory -Wl,--no-entry -Wl,--strip-all -Wl,--max-memory=4294901760 -Wl,--export=__heap_base -Wl,--export=__data_end"
+COMMON="--target=wasm32-freestanding -O3 -nostdlib -std=c11 -Wall -Wextra -Werror -ffp-contract=off -mbulk-memory -Wl,--no-entry -Wl,--strip-all -Wl,--max-memory=4294901760 -Wl,--export=__heap_base -Wl,--export=__data_end"
 SINGLE="-Wl,--export-memory -Wl,--initial-memory=67108864"
 SHARED="-matomics -Wl,--import-memory -Wl,--shared-memory -Wl,--export=__stack_pointer"
 
@@ -31,13 +31,16 @@ for entry in "${BUILDS[@]}"; do
   IFS='|' read -r name vflags mflags <<< "$entry"
   out="$BPL_BUILD/$name.wasm"
   stamp="$(printf '%s\n%s\n%s %s %s\n' "$ZIG_VER" "$SRC_HASH" "$COMMON" "$vflags" "$mflags" | sha256sum | cut -c1-16)"
+  echo "zig $ZIG_VER cc $COMMON $vflags $mflags engine/kernels/q8_0.c" > "$out.flags.new"
   if [[ -f "$out" && -f "$out.stamp" && "$(cat "$out.stamp")" == "$stamp" ]]; then
+    mv "$out.flags.new" "$out.flags"
     echo "[03_build_engine] up to date: $name.wasm"
     continue
   fi
   # shellcheck disable=SC2086
   $ZIG cc $COMMON $vflags $mflags "$KDIR/q8_0.c" -o "$out"
   echo "$stamp" > "$out.stamp"
+  mv "$out.flags.new" "$out.flags"
   echo "[03_build_engine] built: $name.wasm ($(wc -c < "$out") bytes, zig $ZIG_VER)"
   built=$((built + 1))
 done

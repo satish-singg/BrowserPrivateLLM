@@ -7,13 +7,6 @@ export const buildPath = (name) => new URL(`build/${name}.wasm`, ROOT);
 // Relaxed SIMD support of the running engine: does it accept the relaxed build at all?
 export const RELAXED_SUPPORTED = WebAssembly.validate(fs.readFileSync(new URL('build/q8_0_relaxed.wasm', ROOT)));
 
-// The fixed probe vectors compiled into the kernels (engine/kernels/q8_0.c, probe_block_dot).
-export const PROBE_W = [127, -127, 1, -1, 64, -64, 127, 127, -127, -127, 0, 5, -5, 100, -100, 33,
-  -33, 12, -12, 127, -127, 99, -99, 1, 2, 3, -4, 126, -126, 127, -127, 50];
-export const PROBE_X = [127, 127, -127, -127, 127, -127, 127, -127, 127, -127, 9, -8, 7, -6, 5, -4,
-  3, -2, 1, 0, 127, -127, 127, -127, 64, -64, 32, -32, 127, 127, -127, -127];
-export const PROBE_EXPECTED = PROBE_W.reduce((s, w, j) => s + w * PROBE_X[j], 0);
-
 export function loadSingle(name) {
   const mod = new WebAssembly.Module(fs.readFileSync(buildPath(name)));
   const inst = new WebAssembly.Instance(mod, {});
@@ -118,4 +111,58 @@ export function check(ok, label) {
 export function finish(name) {
   if (failures) { console.log(`${name}: ${failures} check(s) FAILED`); process.exit(1); }
   console.log(`${name}: all checks passed`);
+}
+
+// ---- checked-API helpers -------------------------------------------------------------------
+export const STATUS = {
+  0: 'OK', [-2]: 'NONFINITE_SCALE', [-3]: 'BAD_K', [-4]: 'NONFINITE_INPUT', [-5]: 'RANGE', [-6]: 'BOUNDS',
+  [-7]: 'ALIAS', [-8]: 'STATE', [-9]: 'PARTIAL_BLOCK', [-10]: 'NEEDS_EXACT_BUILD', [-11]: 'OVERRUN', [-12]: 'ARENA',
+};
+export const LAYOUT = { GGUF: 1, ROWS: 2 };
+export const TSTATE = { UNALLOCATED: 0, INGESTING: 1, READY: 2, INVALID: 3 };
+export const TFLAG = { NEG128: 1, NEG_SCALE: 2, SUBNORMAL_SCALE: 4 };
+
+// Mirror of make_case() in tests/native/test_kernels.c: GGUF Q8_0 bytes and f32 activations.
+export function makeCase(N, K, seed, allowNeg128 = true) {
+  const nb = K / 32, nblocks = N * nb, gguf = new Uint8Array(nblocks * 34), x = new Float32Array(K);
+  let s = seed >>> 0 || 1;
+  const next = () => { s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0; return s; };
+  for (let i = 0; i < nblocks; i++) {
+    const o = i * 34;
+    let d = 0x1000 + (next() % 0x1800);
+    if (i % 97 === 5) d = 0x0001 + (next() % 0x3ff);
+    if (i % 89 === 3) d |= 0x8000;
+    gguf[o] = d & 0xff; gguf[o + 1] = d >>> 8;
+    for (let j = 0; j < 32; j += 4) {
+      const v = next();
+      for (let k = 0; k < 4; k++) gguf[o + 2 + j + k] = ((((v >>> (8 * k)) & 0xff) % 255) - 127) & 0xff;
+    }
+    if (allowNeg128 && i % 1000 === 7) gguf[o + 2] = 0x80;
+  }
+  for (let k = 0; k < K; k++) x[k] = ((next() % 20001) - 10000) / 1024;
+  return { gguf, x };
+}
+
+// Load a GGUF Q8_0 matrix into a module as a READY tensor through the checked API.
+// Allocates from `heap` (an object { p }) inside the module's memory; returns pointers.
+export function loadTensor(ex, mem, heap, gguf, N, K, layout = LAYOUT.ROWS, chunk = 1 << 22) {
+  const T = align(heap.p); heap.p = T + ex.bpl_tensor_sizeof();
+  const D = align(heap.p); heap.p = D + gguf.length;
+  const S = align(heap.p); heap.p = S + chunk + 64;
+  ensure(mem, heap.p + 65536);
+  const st = ex.bpl_tensor_init_q8_0(T, D, gguf.length, N, K, layout);
+  if (st !== 0) throw new Error(`bpl_tensor_init_q8_0: ${STATUS[st]}`);
+  let have = 0;
+  for (let off = 0; off < gguf.length;) {
+    const take = Math.min(chunk - have, gguf.length - off);
+    new Uint8Array(mem.buffer, S + have, take).set(gguf.subarray(off, off + take));
+    have += take; off += take;
+    const whole = have - (have % 34);
+    if (whole) {
+      const e = ex.bpl_tensor_ingest_q8_0(T, S, whole);
+      if (e !== 0) throw new Error(`bpl_tensor_ingest_q8_0: ${STATUS[e]}`);
+      new Uint8Array(mem.buffer).copyWithin(S, S + whole, S + have); have -= whole;
+    }
+  }
+  return { T, D };
 }
