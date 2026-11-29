@@ -19,5 +19,8 @@ else
   echo "--- threads (relaxed-SIMD build): skipped, not supported by this Node.js"
 fi
 echo "--- Q8_0 quantiser and matmul against the pinned ggml"; node "$T/test_ggml_parity.mjs"
+echo "--- activation-quantisation emulation against the pinned ggml"
+if "$BPL_VENV/bin/python" -c "import numpy" 2>/dev/null; then "$BPL_VENV/bin/python" "$BPL_ROOT/tests/reference/test_act_emulation.py" "$BPL_ROOT"
+else echo "SKIP  numpy not installed in .venv (run: bash scripts/02_build_reference.sh --tiny-only)"; fi
 echo "--- model fetcher (offline, local server)"; python3 "$BPL_ROOT/tests/reference/test_fetch_models.py"
 echo "[05_test_node] All tests passed."

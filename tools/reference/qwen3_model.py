@@ -1,0 +1,109 @@
+"""Qwen3 in NumPy float64 on the dequantised weights of a GGUF file, written from the architecture.
+
+Shared by qwen3_numpy.py (whole-model passes) and qwen3_layers.py (layer-local check). Every weight
+matmul can optionally reproduce the pinned ggml CPU backend's activation quantisation (ggml_emul.py);
+everything else is float64, so this is a high-precision reference with llama.cpp-style activation
+quantisation, not a bit-exact copy of llama.cpp's f32 arithmetic.
+"""
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ggml_emul import emul_matmul  # noqa: E402
+
+
+class Qwen3:
+    def __init__(self, gguf, path):
+        self.gguf = gguf
+        r = gguf.GGUFReader(path)
+        arch = r.fields["general.architecture"].contents()
+        if arch != "qwen3":
+            raise SystemExit(f"{path}: architecture {arch}, this reference implements qwen3 only")
+        meta = lambda k, d=None: r.fields[f"qwen3.{k}"].contents() if f"qwen3.{k}" in r.fields else d  # noqa: E731
+        self.D, self.L = meta("embedding_length"), meta("block_count")
+        self.NH, self.NKV = meta("attention.head_count"), meta("attention.head_count_kv")
+        self.HD = meta("attention.key_length", self.D // self.NH)
+        self.EPS, self.BASE = meta("attention.layer_norm_rms_epsilon"), meta("rope.freq_base", 10000.0)
+        self.T = {t.name: t for t in r.tensors}
+        self.tied = "output.weight" not in self.T
+        self._cache = {}
+
+    def w(self, name, dtype=np.float64):
+        t = self.T[name]
+        return self.gguf.quants.dequantize(t.data, t.tensor_type).astype(dtype)
+
+    def _wc(self, name):
+        if name not in self._cache:
+            self._cache = {k: v for k, v in self._cache.items() if k.split(".")[1] == name.split(".")[1]} if name.startswith("blk.") else {}
+            self._cache[name] = self.w(name)
+        return self._cache[name]
+
+    def mm(self, h, name, emulate, policy):
+        W = self._wc(name)
+        return emul_matmul(h, self.T[name], W, policy) if emulate else h @ W.T
+
+    def rms(self, x, g):
+        return x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + self.EPS) * g
+
+    def rope(self, x, pos):  # NEOX: rotate the two halves of each head
+        half = self.HD // 2
+        inv = self.BASE ** (-np.arange(half, dtype=np.float64) * 2 / self.HD)
+        ang = pos[:, None] * inv[None, :]
+        c, s = np.cos(ang)[:, None, :], np.sin(ang)[:, None, :]
+        x1, x2 = x[..., :half], x[..., half:]
+        return np.concatenate([x1 * c - x2 * s, x2 * c + x1 * s], axis=-1)
+
+    def embed(self, tokens):
+        return self.w("token_embd.weight", np.float32)[np.asarray(tokens, np.int64)].astype(np.float64)
+
+    def attention(self, i, x, emulate, policy):
+        """Attention sub-layer of layer i on residual x (n, D); returns its contribution to the residual."""
+        n, p = len(x), f"blk.{i}."
+        pos = np.arange(n, dtype=np.float64)
+        h = self.rms(x, self.w(p + "attn_norm.weight"))
+        q = self.mm(h, p + "attn_q.weight", emulate, policy).reshape(n, self.NH, self.HD)
+        k = self.mm(h, p + "attn_k.weight", emulate, policy).reshape(n, self.NKV, self.HD)
+        v = self.mm(h, p + "attn_v.weight", emulate, policy).reshape(n, self.NKV, self.HD)
+        if p + "attn_q_norm.weight" in self.T:
+            q, k = self.rms(q, self.w(p + "attn_q_norm.weight")), self.rms(k, self.w(p + "attn_k_norm.weight"))
+        q, k = self.rope(q, pos), self.rope(k, pos)
+        g, mask = self.NH // self.NKV, np.triu(np.full((n, n), -np.inf), 1)
+        att = np.empty((n, self.NH, self.HD))
+        for hh in range(self.NH):
+            s = q[:, hh] @ k[:, hh // g].T / np.sqrt(self.HD) + mask
+            s = np.exp(s - s.max(axis=1, keepdims=True))
+            att[:, hh] = (s / s.sum(axis=1, keepdims=True)) @ v[:, hh // g]
+        return self.mm(att.reshape(n, self.NH * self.HD), p + "attn_output.weight", emulate, policy)
+
+    def ffn(self, i, x, emulate, policy):
+        """SwiGLU sub-layer of layer i on residual x; returns its contribution to the residual."""
+        p = f"blk.{i}."
+        h = self.rms(x, self.w(p + "ffn_norm.weight"))
+        gt, up = self.mm(h, p + "ffn_gate.weight", emulate, policy), self.mm(h, p + "ffn_up.weight", emulate, policy)
+        return self.mm(gt / (1 + np.exp(-gt)) * up, p + "ffn_down.weight", emulate, policy)
+
+    def final_norm(self, x):
+        return self.rms(x, self.w("output_norm.weight"))
+
+    def lm_head(self, xn, emulate, policy):
+        head = self.T["output.weight"] if not self.tied else self.T["token_embd.weight"]
+        V, out, CH = int(head.shape[1]), None, 16384
+        out = np.empty((len(xn), V), np.float32)
+        for r0 in range(0, V, CH):
+            rows = self.gguf.quants.dequantize(head.data[r0:r0 + CH], head.tensor_type).astype(np.float64)
+            if emulate:
+                class _Slice:  # the emulation needs the tensor's type (and raw blocks for Q4_1/Q5_1)
+                    tensor_type, name, data = head.tensor_type, head.name, head.data[r0:r0 + CH]
+                out[:, r0:r0 + CH] = emul_matmul(xn, _Slice, rows, policy).astype(np.float32)
+            else:
+                out[:, r0:r0 + CH] = (xn @ rows.T).astype(np.float32)
+        return out
+
+    def forward(self, tokens, emulate, policy):
+        x = self.embed(tokens)
+        for i in range(self.L):
+            x = x + self.attention(i, x, emulate, policy)
+            x = x + self.ffn(i, x, emulate, policy)
+        return self.lm_head(self.final_norm(x), emulate, policy)

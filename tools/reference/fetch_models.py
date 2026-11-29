@@ -16,8 +16,8 @@ Network
   * Redirects must stay on HTTPS (plain HTTP only when the endpoint itself is plain HTTP, for local tests).
     HF_TOKEN, if set, is sent only to the endpoint's own origin: it is removed from any redirect that
     leaves that origin.
-  * A 206 response must carry a Content-Range that starts where the partial file ends and names the
-    pinned size; anything else restarts the file. Truncated responses, ignored Range requests and bad
+  * A 206 response must carry a Content-Range "bytes <have>-<size-1>/<size>" for the pinned size (no
+    "*" total) and, if it sends Content-Length, a matching body length; anything else restarts the file. Truncated responses, ignored Range requests and bad
     Content-Range headers share a budget of 32 per file and run; network errors get 8 retries with
     backoff. Re-running the script resumes from the partial file.
 
@@ -115,7 +115,8 @@ def download(url, part, expected_size, token, endpoint_origin):
                         print("    server ignored the Range request; starting again from byte 0")
                         incomplete += 1
                         have = 0
-                    elif cr is None or cr[0] != have or (cr[2] is not None and cr[2] != expected_size):
+                    elif cr is None or cr[0] != have or cr[1] != expected_size - 1 or cr[2] != expected_size or \
+                            (r.headers.get("Content-Length") is not None and int(r.headers["Content-Length"]) != cr[1] - cr[0] + 1):
                         print(f"    bad Content-Range {r.headers.get('Content-Range')!r} for a resume at {have}; starting again")
                         incomplete += 1
                         os.remove(part)

@@ -5,7 +5,10 @@
 //   bpl_reference tokenize --model M.gguf --in corpus.tsv --out tokens.tsv
 //   bpl_reference info     --model M.gguf
 //   bpl_reference kernels  --in cases.bin --out results.bin     (no model needed)
-//
+//   bpl_reference actquant --in rows.bin --out blocks.bin        (no model needed)
+//   bpl_reference layers   --model M.gguf --prompts P.tsv --out DIR [--threads 4]
+//   bpl_reference quantize --in F32.gguf --out Q.gguf --ftype q4_k_m
+//   bpl_reference policy
 // Input TSV lines (both modes): name <TAB> parse_special(0|1) <TAB> add_special(0|1|model) <TAB> hex(UTF-8 text)
 //
 // generate writes DIR/<name>.bin per prompt, little-endian:
@@ -19,6 +22,17 @@
 // u32 N, u32 K, N*K/32 GGUF Q8_0 blocks (34 bytes each), K f32 activations. Output: "BPLK" u32 1 u32
 // ncases, per case the activations quantised by ggml's reference quantiser (K/32 blocks), by the CPU
 // backend's quantiser (K/32 blocks), then N f32 dot products from the CPU backend's vec_dot.
+// actquant: input "BPLA" u32 version=1 u32 n u32 K, then n*K f32. Output: the n rows converted by the CPU
+// backend's from_float for Q8_0, then Q8_1, then (if K % 256 == 0) Q8_K, each as ggml's raw blocks.
+//
+// layers: prefill each prompt once (all positions, f32 KV cache) and write DIR/<name>.layers.bin with
+// the f32 tensors llama.cpp computed: for every layer ffn_inp-<i> (residual after attention) and
+// l_out-<i> (residual after the FFN), then result_norm. (The layer-0 input is the token embedding row,
+// an exact dequantisation.) Format: "BPLL" u32 version=1, u32 n_tokens, n_embd, n_layer,
+// i32 tokens[n_tokens], then (1 + 2 * n_layer) tensors of n_tokens x n_embd f32 (token-major).
+//
+// quantize: llama_model_quantize with the named file type (used to make the tiny k-quant test model).
+//
 // info also reports which quantiser policy the CPU backend's Q8_0 activation quantiser follows
 // (ggml_ref, x86 or arm, see engine/kernels/q8_0.c), found by comparing it with all three.
 //
@@ -203,6 +217,39 @@ int main(int argc, char ** argv) {
         return 0;
     }
     if (mode == "policy") { printf("%s\n", detect_policy()); return 0; }
+    if (mode == "actquant") {
+        FILE * in = fopen(get(a, "in").c_str(), "rb");
+        if (!in) die("cannot open " + get(a, "in"));
+        char mag[4]; uint32_t ver, n, K;
+        if (fread(mag, 1, 4, in) != 4 || fread(&ver, 4, 1, in) != 1 || fread(&n, 4, 1, in) != 1 || fread(&K, 4, 1, in) != 1) die("truncated actquant input");
+        if (memcmp(mag, "BPLA", 4) || ver != 1 || K == 0 || K % 32 || (uint64_t) n * K > (1ull << 28)) die("bad actquant input header");
+        std::vector<float> x((size_t) n * K);
+        if (fread(x.data(), 4, x.size(), in) != x.size()) die("truncated actquant input");
+        fclose(in);
+        FILE * out = fopen(get(a, "out").c_str(), "wb");
+        if (!out) die("cannot write " + get(a, "out"));
+        for (ggml_type ty : {GGML_TYPE_Q8_0, GGML_TYPE_Q8_1, GGML_TYPE_Q8_K}) {
+            if (ty == GGML_TYPE_Q8_K && K % 256) continue;
+            const size_t row = ggml_row_size(ty, K);
+            std::vector<uint8_t> b(row * n);
+            for (uint32_t r = 0; r < n; r++) ggml_get_type_traits_cpu(ty)->from_float(x.data() + (size_t) r * K, b.data() + r * row, K);
+            put(out, b.data(), b.size(), "actquant");
+        }
+        if (fclose(out) != 0) die("closing actquant output failed");
+        return 0;
+    }
+    if (mode == "quantize") {
+        static const std::map<std::string, llama_ftype> ft = {{"q4_k_m", LLAMA_FTYPE_MOSTLY_Q4_K_M}, {"q8_0", LLAMA_FTYPE_MOSTLY_Q8_0},
+                                                              {"q4_0", LLAMA_FTYPE_MOSTLY_Q4_0}, {"q4_1", LLAMA_FTYPE_MOSTLY_Q4_1},
+                                                              {"q5_1", LLAMA_FTYPE_MOSTLY_Q5_1}, {"q6_k", LLAMA_FTYPE_MOSTLY_Q6_K}};
+        auto it = ft.find(get(a, "ftype"));
+        if (it == ft.end()) die("unknown --ftype " + get(a, "ftype"));
+        llama_model_quantize_params qp = llama_model_quantize_default_params();
+        qp.ftype = it->second;
+        qp.nthread = 1;
+        if (llama_model_quantize(get(a, "in").c_str(), get(a, "out").c_str(), &qp) != 0) die("llama_model_quantize failed");
+        return 0;
+    }
     llama_model * model = load_model(get(a, "model"), mode == "tokenize");
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int n_vocab = llama_vocab_n_tokens(vocab);
@@ -213,6 +260,59 @@ int main(int argc, char ** argv) {
         printf("q8_0_activation_policy\t%s\n", detect_policy());
         printf("desc\t%s\nn_vocab\t%d\nn_embd\t%d\nadd_bos\t%d\nadd_eos\t%d\neos\t%d\nsystem\t%s\n", buf, n_vocab, llama_model_n_embd(model),
                (int) llama_vocab_get_add_bos(vocab), (int) llama_vocab_get_add_eos(vocab), llama_vocab_eos(vocab), llama_print_system_info());
+    } else if (mode == "layers") {
+        auto lines = read_tsv(get(a, "prompts"));
+        const std::string dir = get(a, "out");
+        const int threads = to_int(get(a, "threads", "4"), "threads", 1, 512);
+        const int n_layer = llama_model_n_layer(model), n_embd = llama_model_n_embd(model);
+        for (auto & l : lines) {
+            auto prompt = tokenize(vocab, l);
+            if (prompt.empty()) die("prompt " + l.name + " has no tokens");
+            struct Cap { std::map<std::string, std::vector<float>> t; int n_tok, n_embd; } cap{{}, (int) prompt.size(), n_embd};
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx = (uint32_t) (prompt.size() + 16);
+            cp.n_batch = cp.n_ubatch = (uint32_t) prompt.size();
+            cp.n_threads = cp.n_threads_batch = threads;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            cp.type_k = cp.type_v = GGML_TYPE_F32;
+            cp.no_perf = true;
+            cp.cb_eval_user_data = &cap;
+            cp.cb_eval = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
+                const char * name = ggml_get_name(t);
+                bool w = !strcmp(name, "result_norm") || !strncmp(name, "ffn_inp-", 8) || !strncmp(name, "l_out-", 6);
+                if (ask) return w;
+                if (!w) return true;
+                auto * c = (Cap *) ud;
+                if (t->type != GGML_TYPE_F32 || t->ne[0] != c->n_embd || t->ne[1] != c->n_tok) die(std::string("unexpected shape or type for ") + name);
+                std::vector<float> v((size_t) c->n_embd * c->n_tok);
+                ggml_backend_tensor_get(t, v.data(), 0, v.size() * 4);
+                c->t[name] = std::move(v);
+                return true;
+            };
+            llama_context * ctx = llama_init_from_model(model, cp);
+            if (!ctx) die("cannot create context for " + l.name);
+            llama_batch b = llama_batch_init((int32_t) prompt.size(), 0, 1);
+            for (size_t i = 0; i < prompt.size(); i++) { b.token[i] = prompt[i]; b.pos[i] = (llama_pos) i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = 1; }
+            b.n_tokens = (int32_t) prompt.size();
+            if (llama_decode(ctx, b)) die("decode failed");
+            llama_batch_free(b);
+            llama_free(ctx);
+            std::vector<std::string> order;
+            for (int i = 0; i < n_layer; i++) { order.push_back("ffn_inp-" + std::to_string(i)); order.push_back("l_out-" + std::to_string(i)); }
+            order.push_back("result_norm");
+            const std::string what = l.name + ".layers.bin";
+            FILE * f = fopen((dir + "/" + what).c_str(), "wb");
+            if (!f) die("cannot write in " + dir);
+            uint32_t hdr[4] = {1, (uint32_t) prompt.size(), (uint32_t) n_embd, (uint32_t) n_layer};
+            put(f, "BPLL", 4, what); put(f, hdr, 16, what); put(f, prompt.data(), 4 * prompt.size(), what);
+            for (auto & nm : order) {
+                auto it = cap.t.find(nm);
+                if (it == cap.t.end()) die("llama.cpp did not produce tensor " + nm);
+                put(f, it->second.data(), 4 * it->second.size(), what);
+            }
+            if (fclose(f) != 0) die("closing " + what + " failed");
+            fprintf(stderr, "%s: %zu tokens, %zu tensors\n", l.name.c_str(), prompt.size(), order.size());
+        }
     } else if (mode == "tokenize") {
         auto lines = read_tsv(get(a, "in"));
         std::ofstream out(get(a, "out"));

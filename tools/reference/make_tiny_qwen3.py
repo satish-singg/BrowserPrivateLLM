@@ -9,7 +9,7 @@ byte-level vocabulary with the qwen2 pre-tokenizer and the Qwen3 special tokens.
 Also writes OUT.tokenizer.json, the same vocabulary in Hugging Face tokenizers format (NFC normaliser,
 the Qwen2 split pattern, byte-level BPE), so the tokenizer oracle path can be exercised offline.
 
-Usage: make_tiny_qwen3.py LLAMA_CPP_DIR OUT.gguf [--seed 7]
+Usage: make_tiny_qwen3.py LLAMA_CPP_DIR OUT.gguf [--seed 7] [--width 64] [--f32]
 """
 import argparse, json, sys
 
@@ -17,12 +17,15 @@ ap = argparse.ArgumentParser()
 ap.add_argument("llama_dir")
 ap.add_argument("out")
 ap.add_argument("--seed", type=int, default=7)
+ap.add_argument("--width", type=int, default=64, help="model width; 256 or more lets llama.cpp quantise to k-quants")
+ap.add_argument("--f32", action="store_true", help="store the matrices as F32 (to be quantised by bpl_reference quantize)")
 a = ap.parse_args()
 sys.path.insert(0, f"{a.llama_dir}/gguf-py")
 import numpy as np  # noqa: E402
 import gguf  # noqa: E402
 
-D, L, FF, NH, NKV, HD = 64, 2, 128, 4, 2, 16
+D, L, NH, NKV = a.width, 2, 4, 2
+FF, HD = 2 * D, D // 4
 
 
 def byte_symbols():
@@ -62,7 +65,7 @@ w.add_key_length(HD)
 w.add_value_length(HD)
 w.add_rope_freq_base(1e6)
 w.add_layer_norm_rms_eps(1e-6)
-w.add_file_type(gguf.LlamaFileType.MOSTLY_Q8_0)
+w.add_file_type(gguf.LlamaFileType.ALL_F32 if a.f32 else gguf.LlamaFileType.MOSTLY_Q8_0)
 w.add_tokenizer_model("gpt2")
 w.add_tokenizer_pre("qwen2")
 w.add_token_list(tokens)
@@ -76,7 +79,10 @@ w.add_add_bos_token(False)
 
 def q8(name, rows, cols, std):
     m = (rng.standard_normal((rows, cols)) * std).astype(np.float32)
-    w.add_tensor(name, gguf.quants.quantize(m, gguf.GGMLQuantizationType.Q8_0), raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+    if a.f32:
+        w.add_tensor(name, m)
+    else:
+        w.add_tensor(name, gguf.quants.quantize(m, gguf.GGMLQuantizationType.Q8_0), raw_dtype=gguf.GGMLQuantizationType.Q8_0)
 
 
 def norm(name, n):

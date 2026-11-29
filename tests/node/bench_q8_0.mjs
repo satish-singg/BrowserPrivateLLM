@@ -33,11 +33,15 @@ if (MODEL) {
   const file = new URL(`models/${MODEL}/${inv.file}`, ROOT), tiny = new URL(`reference/${MODEL}/${inv.file}`, ROOT);
   const gpath = fs.existsSync(file) ? file : tiny;
   const stamp = new URL(gpath.href + '.verified');
-  modelInfo = { id: MODEL, file: inv.file, sha256: fs.existsSync(stamp) ? fs.readFileSync(stamp, 'utf8').trim().split(/\s+/)[0] : crypto.createHash('sha256').update(fs.readFileSync(gpath)).digest('hex') };
+  let sha = null;
+  if (fs.existsSync(stamp)) { try { sha = JSON.parse(fs.readFileSync(stamp, 'utf8')).sha256; } catch { sha = null; } }
+  if (!/^[0-9a-f]{64}$/.test(sha || '')) sha = crypto.createHash('sha256').update(fs.readFileSync(gpath)).digest('hex');
+  modelInfo = { id: MODEL, file: inv.file, sha256: sha };
   const want = ['blk.0.attn_q.weight', 'blk.0.attn_k.weight', 'blk.0.attn_output.weight', 'blk.0.ffn_gate.weight', 'blk.0.ffn_down.weight', 'token_embd.weight'];
   const fd = fs.openSync(gpath, 'r');
   SHAPES = inv.tensors.filter((t) => want.includes(t.name) && t.type === 'Q8_0').map((t) => {
-    const buf = Buffer.alloc(t.bytes); fs.readSync(fd, buf, 0, t.bytes, t.offset);
+    const buf = Buffer.alloc(t.bytes), got = fs.readSync(fd, buf, 0, t.bytes, t.offset);
+    if (got !== t.bytes) throw new Error(`${t.name}: read ${got} of ${t.bytes} bytes (file shorter than its inventory)`);
     return { name: `real ${t.name}`, N: t.shape[1], K: t.shape[0], gguf: new Uint8Array(buf.buffer, buf.byteOffset, t.bytes) };
   });
   fs.closeSync(fd);

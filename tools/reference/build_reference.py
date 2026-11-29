@@ -9,7 +9,9 @@ For each model, into reference/<id>/:
   kv_f16/<prompt>.bin       same as batch with an f16 KV cache, to show what f16 KV changes
   deq/<prompt>.npy          float64 forward pass on dequantized weights, f32 logits for every row
   deq/<prompt>_q8emu.npy    the same with llama.cpp's activation quantisation emulated
-  deq/<prompt>.json         how far llama.cpp is from both
+  deq/<prompt>.json         how far llama.cpp is from both (whole model, reported)
+  layers/<prompt>.layers.bin  llama.cpp's residual stream after every sub-layer (bpl_reference layers)
+  layers/<prompt>.json      layer-local comparison (the strict cross-check, gated)
   summary.json              versions, machine, quantiser policy, prompts, generated text, all metrics
   steps/<step>.json         one manifest per step (see below)
 and, per tokenizer, into reference/tokenizer/<tokenizer id>/:
@@ -22,7 +24,7 @@ Integrity and resumption
     every output file. A step is skipped only when that key is unchanged AND every recorded output still
     exists with its recorded hash; otherwise it runs again.
 Gates
-  * A step that fails a gate (the quantisation-emulating float64 cross-check, a GGUF inventory problem, a tokenizer
+  * A step that fails a gate (the layer-local cross-check, a GGUF inventory problem, a tokenizer
     disagreement that is not explained) is recorded, the remaining steps still run, and the script exits
     with status 1 at the end, listing every failure. Failed steps are not stamped, so they run again.
   * Tokenizer policy: the Hugging Face tokenizer is the oracle. A string on which llama.cpp disagrees is
@@ -55,7 +57,9 @@ def script(name):
 
 
 def step(sdir, name, inputs, scripts, outputs, fn, extra=""):
-    """inputs: {label: sha256}; scripts: paths whose content defines the step; outputs: paths it writes."""
+    """inputs: {label: sha256 or parameter}; scripts: paths whose content defines the step (this file is
+    always included); outputs: paths it writes."""
+    scripts = list(scripts) + [os.path.abspath(__file__)]
     key = hashlib.sha256(json.dumps({"inputs": inputs, "scripts": {os.path.basename(s): sha_file(s) for s in scripts},
                                      "extra": extra}, sort_keys=True).encode()).hexdigest()
     man = os.path.join(sdir, name + ".json")
@@ -120,10 +124,19 @@ def main():
         tdir = os.path.join(root, "reference", "tiny-qwen3")
         os.makedirs(os.path.join(tdir, "steps"), exist_ok=True)
         path = os.path.join(tdir, "tiny-qwen3.gguf")
-        step(os.path.join(tdir, "steps"), "write_tiny_model", {}, [script("make_tiny_qwen3.py")],
-             [path, path.removesuffix(".gguf") + ".tokenizer.json"],
+        tokj = path.removesuffix(".gguf") + ".tokenizer.json"
+        step(os.path.join(tdir, "steps"), "write_tiny_model", {}, [script("make_tiny_qwen3.py")], [path, tokj],
              lambda: run([py, script("make_tiny_qwen3.py"), a.llama_dir, path]))
-        jobs.append(("tiny-qwen3", path, path.removesuffix(".gguf") + ".tokenizer.json", "tiny-qwen3"))
+        jobs.append(("tiny-qwen3", path, tokj, "tiny-qwen3"))
+        # The same architecture at width 256 quantised by llama.cpp to Q4_K_M, so the k-quant (Q8_K) path is
+        # covered offline too.
+        kdir = os.path.join(root, "reference", "tiny-qwen3-k")
+        os.makedirs(os.path.join(kdir, "steps"), exist_ok=True)
+        kf32, kpath = os.path.join(kdir, "tiny-qwen3-k-f32.gguf"), os.path.join(kdir, "tiny-qwen3-k.gguf")
+        step(os.path.join(kdir, "steps"), "write_tiny_k_model", {"bpl_reference": tool["bpl_reference"]}, [script("make_tiny_qwen3.py")], [kf32, kpath],
+             lambda: (run([py, script("make_tiny_qwen3.py"), a.llama_dir, kf32, "--width", "256", "--f32"]),
+                      run([a.bin, "quantize", "--in", kf32, "--out", kpath, "--ftype", "q4_k_m"])))
+        jobs.append(("tiny-qwen3-k", kpath, tokj, "tiny-qwen3"))
     wanted = [s for s in a.models.split(",") if s] or ([] if a.tiny else [m["id"] for m in cfg["models"] if m["enabled"] and m["role"] == "chat"])
     for mid in wanted:
         m = by_id.get(mid) or sys.exit(f"unknown model id {mid}")
@@ -148,7 +161,7 @@ def main():
         print(f"[reference] {mid}")
         out = os.path.join(root, "reference", mid)
         sdir = os.path.join(out, "steps")
-        for d in ("batch", "single", "kv_f16", "deq", "steps"):
+        for d in ("batch", "single", "kv_f16", "deq", "layers", "steps"):
             os.makedirs(os.path.join(out, d), exist_ok=True)
         model_sha = sha_file(path)
         minp = {"model": model_sha, **tool}
@@ -166,7 +179,7 @@ def main():
         open(ptsv, "w").write("".join(lines))
         first = os.path.join(out, "first_prompt.tsv")
         open(first, "w").write(lines[0])
-        pinp = {**minp, "prompts": hashlib.sha256(json.dumps(pcfg, sort_keys=True).encode()).hexdigest()}
+        pinp = {**minp, "prompts": hashlib.sha256(json.dumps(pcfg, sort_keys=True).encode()).hexdigest(), "threads": a.threads}
         gen = [a.bin, "generate", "--model", path, "--steps", str(pcfg["steps"]), "--full", str(pcfg["full_logit_rows"]),
                "--topk", str(pcfg["topk"]), "--threads", str(a.threads)]
         bins = lambda d, ns: [os.path.join(out, d, n + ".bin") for n in ns]  # noqa: E731
@@ -177,6 +190,28 @@ def main():
              lambda: run(gen + ["--prompts", first, "--out", os.path.join(out, "kv_f16"), "--kv", "f16"]))
 
         policy = run([a.bin, "policy"]).stdout.strip()
+        os.makedirs(os.path.join(out, "layers"), exist_ok=True)
+        lbins = [os.path.join(out, "layers", n + ".layers.bin") for n in names]
+        step(sdir, "llama_layers", pinp, [], lbins,
+             lambda: run([a.bin, "layers", "--model", path, "--prompts", ptsv, "--out", os.path.join(out, "layers"), "--threads", str(a.threads)]))
+        for n, lb in zip(names, lbins):
+            bin_n, lj = os.path.join(out, "batch", n + ".bin"), os.path.join(out, "layers", n + ".json")
+            if not (os.path.exists(lb) and os.path.exists(bin_n)):
+                continue
+
+            def layer_local(lb=lb, bin_n=bin_n, lj=lj, n=n):
+                if os.path.exists(lj):
+                    os.remove(lj)
+                try:
+                    run([py, script("qwen3_layers.py"), a.llama_dir, path, lb, bin_n, lj, "--policy", policy], gate=True)
+                finally:
+                    if os.path.exists(lj):
+                        rep = json.load(open(lj))
+                        em, un = rep["emulated"], rep["unquantised"]
+                        print(f"    {n}: layer-local max {em['max']:.2e} (median {em['median']:.1e}, worst {em['worst_sublayer']} row {em['worst_row']}) "
+                              f"| without activation quantisation max {un['max']:.2e} ({un['worst_sublayer']})")
+            step(sdir, f"layer_local_{n}", {**minp, "layers": sha_file(lb), "llama_output": sha_file(bin_n), "policy": policy},
+                 [script("qwen3_layers.py"), script("qwen3_model.py"), script("ggml_emul.py"), script("refbin.py")], [lj], layer_local)
         for n in names:
             bin_n = os.path.join(out, "batch", n + ".bin")
             if not os.path.exists(bin_n):
@@ -191,13 +226,13 @@ def main():
                 finally:
                     if os.path.exists(rj):
                         rep = json.load(open(rj))
-                        ex, em, e32 = rep["exact"], rep["emulated"], rep["emulated_float32"]
-                        print(f"    {n}: exact rel L2 {ex['max_rel_l2']:.4f} (median {ex['median_rel_l2']:.4f}, worst row {ex['worst_row']}) "
-                              f"cos {ex['min_cosine']:.4f} greedy {ex['greedy_agreement']:.3f} | emulated rel L2 {em['max_rel_l2']:.2e} "
-                              f"cos {em['min_cosine']:.6f} KL {em['max_kl']:.1e} greedy {em['greedy_agreement']:.3f} (worst row {em['worst_row']}) "
-                              f"| emulated f32 rel L2 {e32['max_rel_l2']:.2e} cos {e32['min_cosine']:.6f} (worst row {e32['worst_row']})")
+                        ex, em = rep["exact"], rep["emulated"]
+                        print(f"    {n}: whole model (reported): exact rel L2 {ex['max_rel_l2']:.4f} cos {ex['min_cosine']:.4f} "
+                              f"greedy {ex['greedy_agreement']:.3f} | emulated rel L2 {em['max_rel_l2']:.4f} cos {em['min_cosine']:.5f} "
+                              f"greedy {em['greedy_agreement']:.3f}")
             step(sdir, f"float64_reference_{n}", {**minp, "llama_output": sha_file(bin_n), "policy": policy},
-                 [script("qwen3_numpy.py"), script("refbin.py")], [npy, npy.removesuffix(".npy") + "_q8emu.npy", rj], deq)
+                 [script("qwen3_numpy.py"), script("qwen3_model.py"), script("ggml_emul.py"), script("refbin.py")],
+                 [npy, npy.removesuffix(".npy") + "_q8emu.npy", rj], deq)
 
         tdir = os.path.join(root, "reference", "tokenizer", tok_id)
         tsdir = os.path.join(tdir, "steps")
