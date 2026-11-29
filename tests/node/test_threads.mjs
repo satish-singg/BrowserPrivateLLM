@@ -1,158 +1,125 @@
-// Multi-threaded Q8_0 matmul on one shared WebAssembly.Memory with persistent workers.
+// Multi-threaded checked matmul on one shared WebAssembly.Memory (pool.mjs).
 //
-// Barrier protocol (the one the engine uses):
-//   coordinator: done = T; op = job; gen += 1; notify(gen)
-//                spin up to SPIN_MS on done == 0, then Atomics.wait(done, current) until it is 0
-//   worker:      while (gen == seen) wait(gen, seen); seen = gen; compute its rows;
-//                if (sub(done, 1) == 1) notify(done)
-// The last worker to finish always notifies the coordinator, so its wait cannot miss the wake-up,
-// and every wait sits in a loop that re-checks its condition, because a wait can return early.
+// Correctness: every output bit-identical to the single-thread result for 1, 2, 4 and 8 workers,
+// both layouts, with even and random row partitions; cancellation leaves the output untouched;
+// memory growth while the pool runs; a checked-call error inside a worker fails the job.
+// Robustness: injected failures (before ready, exception mid-job, silent exit mid-job, hang mid-job)
+// end the job with an error within the deadline and the pool shuts down; a new pool then works.
+// Instantiation: stack placed first, initialised data not reset by later instances, guard zones
+// between worker stacks intact, stack high-water mark reported.
+// Throughput (steady state, spawn excluded) and barrier round trip are reported.
 //
-// Checks: every output element bit-identical to the single-thread result for 1, 2, 4 and 8 workers,
-// on both weight layouts; initialised data not reset by later instances (passive segments);
-// per-worker stack canaries intact; spawn cost reported apart from steady-state throughput.
-//
-// Environment:  BPL_BIG=1  use a matrix of at least 256 MiB per layout (DRAM-bound) instead of 8.5 MiB.
-//               BPL_BUILD=q8_0_relaxed_mt  test the relaxed-SIMD build instead of SIMD128.
-import { Worker, isMainThread, workerData, parentPort } from 'node:worker_threads';
+// Environment: BPL_BIG=1 uses a 272 MiB weight matrix (streams from memory) instead of 8.5 MiB.
+//              BPL_BUILD=q8_0_relaxed_mt tests the relaxed-SIMD build instead of SIMD128.
 import fs from 'node:fs';
+import os from 'node:os';
+import { Pool, PoolError, INJECT } from './pool.mjs';
+import { rng, check, finish, fmt, bitEqual, align, ROOT, loadTensor, LAYOUT, makeCase } from './common.mjs';
 
-const CTL = { GEN: 0, DONE: 1, OP: 2, N: 3, K: 4, W: 5, XQ: 6, XS: 7, OUT: 8, T: 9 };   // Int32 slots
-const OP_GGUF = 1, OP_ROWS = 2, OP_STOP = 3;
-const STACK_SIZE = 256 * 1024, CANARY = 0xC0FFEE11 | 0;
+const BUILD = process.env.BPL_BUILD || 'q8_0_simd_mt', BIG = process.env.BPL_BIG === '1';
+const K = 1024, N = BIG ? 262144 : 8192, nb = K / 32, stride = K + nb * 2;
+const mod = new WebAssembly.Module(fs.readFileSync(new URL(`build/${BUILD}.wasm`, ROOT)));
+console.log(`build ${BUILD}, matrix ${N} x ${K} (${fmt(N * stride / 2 ** 20, 1)} MiB per layout), ${os.cpus().length} logical CPUs`);
 
-if (!isMainThread) {
-  // ---------------- worker ----------------
-  const { mem, mod, id, ctlAddr, stackTop, stackBottom } = workerData;
-  try {
-    const inst = new WebAssembly.Instance(mod, { env: { memory: mem } });
-    inst.exports.__stack_pointer.value = stackTop;
-    const ctl = new Int32Array(mem.buffer, ctlAddr, 32), u32 = new Uint32Array(mem.buffer);
-    for (let i = 0; i < 4; i++) u32[(stackBottom >>> 2) + i] = CANARY >>> 0;
-    let seen = Atomics.load(ctl, CTL.GEN);     // start from the current generation, never from 0
-    parentPort.postMessage({ ready: true });
-    for (;;) {
-      // Re-check after every wake-up: a wait can return without the generation having changed.
-      while (Atomics.load(ctl, CTL.GEN) === seen) Atomics.wait(ctl, CTL.GEN, seen);
-      seen = Atomics.load(ctl, CTL.GEN);
-      const op = ctl[CTL.OP];
-      if (op === OP_STOP) break;
-      const N = ctl[CTL.N], T = ctl[CTL.T], r0 = Math.floor((N * id) / T), r1 = Math.floor((N * (id + 1)) / T);
-      const fn = op === OP_GGUF ? inst.exports.matmul_q8_0_gguf : inst.exports.matmul_q8_0_rows;
-      fn(ctl[CTL.W] >>> 0, ctl[CTL.XQ] >>> 0, ctl[CTL.XS] >>> 0, ctl[CTL.OUT] >>> 0, ctl[CTL.K], r0, r1);
-      if (Atomics.sub(ctl, CTL.DONE, 1) === 1) Atomics.notify(ctl, CTL.DONE);
-    }
-    let ok = true;
-    for (let i = 0; i < 4; i++) ok &&= u32[(stackBottom >>> 2) + i] === CANARY >>> 0;
-    parentPort.postMessage({ stopped: true, canaryOk: ok });
-  } catch (e) {
-    parentPort.postMessage({ error: String(e && e.stack || e) });
-  }
-} else {
-  // ---------------- coordinator ----------------
-  const { rng, f32ToF16, quantizeBlockRef, check, finish, fmt, bitEqual, align, ROOT } = await import('./common.mjs');
-  const BUILD = process.env.BPL_BUILD || 'q8_0_simd_mt', BIG = process.env.BPL_BIG === '1';
-  const SPIN_MS = 0.2, TIMEOUT_MS = 10000, THREADS = [1, 2, 4, 8];
-  const K = 1024, N = BIG ? 262144 : 8192, nb = K / 32, stride = K + nb * 2;    // 262144 rows = 272 MiB per layout
-  const mod = new WebAssembly.Module(fs.readFileSync(new URL(`build/${BUILD}.wasm`, ROOT)));
-  console.log(`build ${BUILD}, matrix ${N} x ${K} (${fmt(N * stride / 2 ** 20, 1)} MiB per layout), ` +
-    `${(await import('node:os')).cpus().length} logical CPUs`);
+const mem = new WebAssembly.Memory({ initial: 17, maximum: 65535, shared: true });
+const main = new WebAssembly.Instance(mod, { env: { memory: mem } }).exports;
+check(main.__stack_pointer.value <= main.__data_end.value, `stack placed first (stack top ${main.__stack_pointer.value} <= data end ${main.__data_end.value})`);
 
-  // Memory layout: [stack of instance 0 | data] heap: ctl | worker stacks | W gguf | W rows | xq | xs | out x2
-  const mem = new WebAssembly.Memory({ initial: 17, maximum: 65535, shared: true });
-  const main = new WebAssembly.Instance(mod, { env: { memory: mem } }).exports;
-  let p = align(main.__heap_base.value);
-  const ctlAddr = p; p = align(p + 128);
-  const stacks = []; for (let t = 0; t < 8; t++) { stacks.push({ bottom: p, top: p + STACK_SIZE }); p += STACK_SIZE; }
-  const W = p; p = align(p + N * nb * 34);
-  const RW = p; p = align(p + N * stride);
-  const XQ = p; p = align(p + K); const XS = p; p = align(p + nb * 4);
-  const OUT = p; p = align(p + N * 4); const REF = p; p = align(p + N * 4);
-  mem.grow(Math.ceil((p - mem.buffer.byteLength) / 65536) + 1);
-  const u8 = new Uint8Array(mem.buffer), dv = new DataView(mem.buffer), ctl = new Int32Array(mem.buffer, ctlAddr, 32);
+// Weights: no -128 values so the relaxed build can run them too.
+const { gguf, x } = makeCase(N, K, 7, false);
+const heap = { p: align(main.__heap_base.value) };
+const rowsT = loadTensor(main, mem, heap, gguf, N, K, LAYOUT.ROWS);
+const ggufT = loadTensor(main, mem, heap, gguf, N, K, LAYOUT.GGUF);
+const X = align(heap.p), XQ = align(X + K * 4), XS = align(XQ + K), OUT = align(XS + nb * 4), REF = align(OUT + N * 4), REGION = align(REF + N * 4);
+const poolEnd = REGION + 128 + 8 * (256 * 1024 + 4096) + 4096;
+mem.grow(Math.max(0, Math.ceil((poolEnd + 65536 - mem.buffer.byteLength) / 65536)));
+new Float32Array(mem.buffer, X, K).set(x);
+check(main.bpl_quantize_x_q8_0(X, K, XQ, XS) === 0, 'quantize activations');
 
-  // Deterministic GGUF Q8_0 weights (fast fill: per-block scale from a table, int8 in [-127, 127]).
-  const R = rng(7);
-  const scales = Array.from({ length: 64 }, () => f32ToF16(0.0005 + R.uni() * 0.02));
-  for (let blk = 0; blk < N * nb; blk++) {
-    const o = W + blk * 34;
-    dv.setUint16(o, scales[blk & 63], true);
-    for (let j = 0; j < 32; j += 4) { const v = R.next(); for (let k = 0; k < 4; k++) u8[o + 2 + j + k] = ((((v >>> (8 * k)) & 0xff) % 255) - 127) & 0xff; }
-  }
-  const x = new Float32Array(K); for (let k = 0; k < K; k++) x[k] = R.gauss();
-  for (let b = 0; b < nb; b++) { const { d, q } = quantizeBlockRef(x.subarray(b * 32, b * 32 + 32)); dv.setFloat32(XS + b * 4, d, true); for (let j = 0; j < 32; j++) u8[XQ + b * 32 + j] = q[j] & 0xff; }
-  const tr0 = performance.now();
-  check(main.repack_q8_0_rows(W, RW, N, K) === 0, `repack GGUF -> Rows (${fmt(N * stride / 2 ** 20, 1)} MiB in ${fmt(performance.now() - tr0, 1)} ms)`);
-
-  // Passive-segment check: change initialised data, then create more instances.
-  const segAddr = main.segment_probe_addr(), u32 = new Uint32Array(mem.buffer);
-  check(u32[segAddr >>> 2] === 0x5EED1234, 'initialised data present after the first instance');
-  u32[segAddr >>> 2] = 777;
-
-  // Single-thread references computed by instance 0 on this thread.
-  const refs = {};
-  for (const [op, fn, w] of [[OP_GGUF, main.matmul_q8_0_gguf, W], [OP_ROWS, main.matmul_q8_0_rows, RW]]) {
-    fn(w, XQ, XS, REF, K, 0, N);
-    refs[op] = new Float32Array(mem.buffer, REF, N).slice();
-  }
-  check(bitEqual(refs[OP_GGUF], refs[OP_ROWS]), 'single thread: Rows output bit-identical to GGUF output');
-
-  function job(op, T) {
-    Atomics.store(ctl, CTL.DONE, T);
-    ctl[CTL.OP] = op; ctl[CTL.N] = N; ctl[CTL.K] = K; ctl[CTL.T] = T;
-    ctl[CTL.W] = op === OP_GGUF ? W : RW; ctl[CTL.XQ] = XQ; ctl[CTL.XS] = XS; ctl[CTL.OUT] = OUT;
-    Atomics.add(ctl, CTL.GEN, 1);
-    Atomics.notify(ctl, CTL.GEN);
-    if (op === OP_STOP) return;
-    const t0 = performance.now();
-    while (Atomics.load(ctl, CTL.DONE) !== 0 && performance.now() - t0 < SPIN_MS) { /* short spin */ }
-    for (let v; (v = Atomics.load(ctl, CTL.DONE)) !== 0;) {
-      if (Atomics.wait(ctl, CTL.DONE, v, TIMEOUT_MS) === 'timed-out') throw new Error(`barrier timed out (done=${v})`);
-    }
-  }
-
-  const rows = [];
-  for (const T of THREADS) {
-    const t0 = performance.now();
-    const workers = [], messages = [];
-    await Promise.all(Array.from({ length: T }, (_, id) => new Promise((resolve, reject) => {
-      const w = new Worker(new URL(import.meta.url), { workerData: { mem, mod, id, ctlAddr, stackTop: stacks[id].top, stackBottom: stacks[id].bottom } });
-      workers.push(w);
-      w.on('message', (m) => { if (m.error) { console.error(`worker ${id} failed: ${m.error}`); process.exit(1); } else if (m.ready) resolve(); else messages.push(m); });
-      w.on('error', reject);
-    })));
-    const spawnMs = performance.now() - t0;
-    check(u32[segAddr >>> 2] === 777, `${T} worker(s): initialised data not reset by ${T} more instance(s)`);
-
-    const result = { T, spawnMs };
-    for (const op of [OP_GGUF, OP_ROWS]) {
-      job(op, T);                                                   // warm-up and correctness
-      const out = new Float32Array(mem.buffer, OUT, N);
-      check(bitEqual(out, refs[op]), `${T} worker(s), ${op === OP_GGUF ? 'GGUF' : 'Rows'} layout: all ${N} outputs bit-identical to 1 thread`);
-      out.fill(NaN);
-      let iters = 0; const tb = performance.now();
-      do { job(op, T); iters++; } while (performance.now() - tb < (BIG ? 2000 : 600));
-      const sec = (performance.now() - tb) / 1000;
-      result[op] = (iters * N * stride) / sec / 1e9;
-    }
-    // Barrier latency: a 1-row-per-worker job, so the time is almost all synchronisation.
-    { const saveN = N; let it = 0; const tb = performance.now();
-      do { Atomics.store(ctl, CTL.DONE, T); ctl[CTL.OP] = OP_ROWS; ctl[CTL.N] = T; ctl[CTL.T] = T; Atomics.add(ctl, CTL.GEN, 1); Atomics.notify(ctl, CTL.GEN);
-        const t1 = performance.now(); while (Atomics.load(ctl, CTL.DONE) !== 0 && performance.now() - t1 < SPIN_MS) {}
-        for (let v; (v = Atomics.load(ctl, CTL.DONE)) !== 0;) if (Atomics.wait(ctl, CTL.DONE, v, TIMEOUT_MS) === 'timed-out') throw new Error('barrier timed out');
-        it++; } while (performance.now() - tb < 300);
-      result.barrierUs = ((performance.now() - tb) * 1000) / it; ctl[CTL.N] = saveN; }
-
-    const stopped = new Promise((resolve) => { let n = 0; for (const w of workers) w.on('message', (m) => { if (m.stopped) { messages.push(m); if (++n === T) resolve(); } }); });
-    job(OP_STOP, T);
-    await Promise.race([stopped, new Promise((_, rej) => setTimeout(() => rej(new Error('workers did not stop')), TIMEOUT_MS))]);
-    check(messages.filter((m) => m.stopped).every((m) => m.canaryOk), `${T} worker(s): stack canaries intact`);
-    await Promise.all(workers.map((w) => w.terminate()));
-    rows.push(result);
-  }
-
-  console.log('\nworkers | spawn + instantiate | GGUF layout | Rows layout | barrier round trip');
-  for (const r of rows) console.log(`${String(r.T).padStart(7)} | ${fmt(r.spawnMs, 1).padStart(16)} ms | ${fmt(r[OP_GGUF], 2).padStart(6)} GB/s | ${fmt(r[OP_ROWS], 2).padStart(6)} GB/s | ${fmt(r.barrierUs, 1).padStart(8)} us`);
-  console.log('(steady state: spawn excluded; worker counts above the logical CPU count are oversubscribed)');
-  finish('test_threads');
+const refs = {};
+for (const [name, t] of [['Rows', rowsT.T], ['GGUF', ggufT.T]]) {
+  check(main.bpl_matmul_q8_0(t, XQ, XS, REF, 0, N) === 0, `single-thread reference, ${name} layout`);
+  refs[name] = new Float32Array(mem.buffer, REF, N).slice();
 }
+check(bitEqual(refs.Rows, refs.GGUF), 'single thread: Rows output bit-identical to GGUF output');
+
+const segAddr = main.segment_probe_addr();
+check(new Uint32Array(mem.buffer)[segAddr >>> 2] === 0x5EED1234, 'initialised data present after the first instance');
+new Uint32Array(mem.buffer)[segAddr >>> 2] = 777;
+
+const evenCuts = (T, n = N) => Array.from({ length: T + 1 }, (_, i) => Math.floor((n * i) / T));
+const R = rng(2024);
+const randomCuts = (T) => [0, ...Array.from({ length: T - 1 }, () => R.next() % (N + 1)), N].sort((a, b) => a - b);
+const outView = () => new Float32Array(mem.buffer, OUT, N);
+
+const table = [];
+for (const T of [1, 2, 4, 8]) {
+  const pool = await new Pool(mem, mod, REGION).start(T);
+  check(new Uint32Array(mem.buffer)[segAddr >>> 2] === 777, `${T} worker(s): initialised data not reset by ${T} more instance(s)`);
+  const row = { T, spawnMs: pool.spawnMs };
+  for (const [name, t] of [['GGUF', ggufT.T], ['Rows', rowsT.T]]) {
+    outView().fill(NaN);
+    pool.run(t, XQ, XS, OUT, evenCuts(T));
+    check(bitEqual(outView(), refs[name]), `${T} worker(s), ${name} layout, even partition: all ${N} outputs bit-identical to 1 thread`);
+    let allSame = true;
+    for (let i = 0; i < 5; i++) { outView().fill(NaN); pool.run(t, XQ, XS, OUT, randomCuts(T)); allSame &&= bitEqual(outView(), refs[name]); }
+    check(allSame, `${T} worker(s), ${name} layout, 5 random partitions: bit-identical every time`);
+    let it = 0; const tb = performance.now();
+    do { pool.run(t, XQ, XS, OUT, evenCuts(T)); it++; } while (performance.now() - tb < (BIG ? 2000 : 500));
+    row[name] = (it * N * stride) / ((performance.now() - tb) / 1000) / 1e9;
+  }
+  outView().fill(NaN);
+  pool.run(rowsT.T, XQ, XS, OUT, evenCuts(T), { cancel: true });
+  check(outView().every(Number.isNaN), `${T} worker(s): a cancelled job writes nothing`);
+  { let it = 0; const tb = performance.now();
+    do { pool.run(rowsT.T, XQ, XS, OUT, evenCuts(T, T)); it++; } while (performance.now() - tb < 300);
+    row.barrierUs = ((performance.now() - tb) * 1000) / it; }
+  const { used, guardsIntact } = pool.stackReport();
+  check(guardsIntact && used.every((u) => u >= 4096 && u < 256 * 1024), `${T} worker(s): each stack used in its own region (high-water ${Math.min(...used)}-${Math.max(...used)} bytes), guard zones untouched`);
+  await pool.close();
+  table.push(row);
+}
+
+// A checked-call error inside a worker fails the job (output overlapping the weights).
+{
+  const pool = await new Pool(mem, mod, REGION).start(2);
+  let err = null;
+  try { pool.run(rowsT.T, XQ, XS, rowsT.D, evenCuts(2)); } catch (e) { err = e; }
+  check(err instanceof PoolError && /code -7/.test(err.message), `checked error inside a worker fails the job: ${err && err.message}`);
+  await pool.close();
+}
+
+// Memory growth while the pool is running: an output placed beyond the old end of memory.
+{
+  const pool = await new Pool(mem, mod, REGION).start(2);
+  const oldEnd = mem.buffer.byteLength;
+  mem.grow(Math.ceil((N * 4 + 65536) / 65536));
+  const OUT2 = align(oldEnd);
+  new Float32Array(mem.buffer, OUT2, N).fill(NaN);
+  pool.run(rowsT.T, XQ, XS, OUT2, evenCuts(2));
+  check(bitEqual(new Float32Array(mem.buffer, OUT2, N), refs.Rows), 'memory grown while the pool runs: output beyond the old end is correct');
+  await pool.close();
+}
+
+// Failure injection: each must end with an error inside the deadline, then a fresh pool must work.
+for (const [mode, label] of [[INJECT.THROW_BEFORE_READY, 'exception before ready'], [INJECT.THROW_MID_JOB, 'exception mid-job'],
+  [INJECT.EXIT_MID_JOB, 'silent exit mid-job'], [INJECT.HANG_MID_JOB, 'hang mid-job']]) {
+  const t0 = performance.now();
+  let err = null;
+  const pool = new Pool(mem, mod, REGION, { jobTimeoutMs: 800 });
+  try { await pool.start(4, { injectId: 2, injectMode: mode }); pool.run(rowsT.T, XQ, XS, OUT, evenCuts(4)); } catch (e) { err = e; }
+  await pool.close();
+  const ms = performance.now() - t0;
+  check(err instanceof PoolError && ms < 5000, `injected ${label}: job fails cleanly in ${fmt(ms, 0)} ms (${err && err.message})`);
+  const fresh = await new Pool(mem, mod, REGION).start(4);
+  outView().fill(NaN);
+  fresh.run(rowsT.T, XQ, XS, OUT, evenCuts(4));
+  check(bitEqual(outView(), refs.Rows), `after ${label}: a new pool gives correct results`);
+  await fresh.close();
+}
+
+console.log('\nworkers | spawn + instantiate | GGUF layout | Rows layout | barrier round trip');
+for (const r of table) console.log(`${String(r.T).padStart(7)} | ${fmt(r.spawnMs, 1).padStart(16)} ms | ${fmt(r.GGUF, 2).padStart(6)} GB/s | ${fmt(r.Rows, 2).padStart(6)} GB/s | ${fmt(r.barrierUs, 1).padStart(8)} us`);
+console.log('(nominal weight-stream throughput: matrix bytes / time, steady state, spawn excluded;');
+console.log(` worker counts above the ${os.cpus().length} logical CPUs are oversubscribed and show scheduling robustness, not efficiency)`);
+finish('test_threads');
