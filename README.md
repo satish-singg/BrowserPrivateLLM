@@ -1,53 +1,73 @@
 # BrowsePrivateLLM
 
-A from-scratch CPU inference engine for GGUF language models, compiled to WebAssembly, that runs in a browser tab with no server, no GPU and no API key. The goals are independently verifiable numerical parity with llama.cpp, browser-level privacy controls, and local document retrieval with the same engine.
+A from-scratch CPU inference engine for GGUF language models, compiled to WebAssembly, that runs in a browser tab with no server, no GPU and no API key. The goals are numerical parity with llama.cpp that anyone can check, privacy controls the browser enforces rather than promises, and local document retrieval with the same engine.
 
-The first target model is Qwen3-0.6B. The engine is Zig with the hot kernels in C (`wasm_simd128.h` intrinsics) built by `zig cc`, targeting `wasm32-freestanding` with no libc.
+The first target model is Qwen3-0.6B. The kernels are C (`wasm_simd128.h` intrinsics) built by `zig cc` for `wasm32-freestanding` with no libc and no libm; the same source also builds natively for parity tests.
 
 ## Current state
 
-The repository contains the Q8_0 kernel package: activation quantisation, GGUF Q8_0 repacking with validation, and matrix-vector kernels in scalar, SIMD128 and relaxed-SIMD builds, single-threaded and on shared memory with Web-Worker-style threads, plus a native build of the same source. Every kernel is tested on every output element against a float64 reference, the WebAssembly scalar build is bit-identical to the native build, and the threaded builds are bit-identical at 1, 2, 4 and 8 workers. The full forward pass, tokenizer, GGUF reader and browser app follow the phases in [docs/roadmap.md](docs/roadmap.md).
+- **Q8_0 kernel package.** A checked API over unchecked fast kernels: every call validates its buffers against the memory arena, rejects overlapping buffers, and only runs on tensors that were fully and correctly ingested. Scalar, SIMD128 and relaxed-SIMD builds, single-threaded and on shared memory, plus a native build. A persistent worker pool with cancel, failure detection and per-worker stacks.
+- **Reference pipeline.** Pinned model files, a pinned llama.cpp build with a dump tool, a float64 Qwen3 reference on the dequantized weights, a GGUF inventory and a 2,213-string tokenizer corpus with Hugging Face oracle ids. It runs offline on a synthetic tiny Qwen3 model and, on a machine that reaches Hugging Face, on the real models.
+
+The tokenizer, GGUF reader, forward pass and browser app follow the phases in [docs/roadmap.md](docs/roadmap.md).
 
 ## Quick start
 
-Needs Python 3 (for the pinned Zig toolchain) and Node.js 18 or newer. Works on Linux, macOS, Kaggle and Colab.
+Needs Python 3 and Node.js 18 or newer. Works on Linux and macOS laptops, rented machines, Kaggle and Colab; nothing needs sudo.
 
 ```bash
 git clone https://github.com/satish-singg/BrowserPrivateLLM.git
 cd BrowserPrivateLLM
-bash scripts/00_setup.sh      # installs Zig 0.17.1 into .venv/ (or .tools/zig/)
-bash scripts/05_test_node.sh  # builds all variants, runs every correctness test
-bash scripts/07_bench.sh      # steady-state benchmarks, saved to benchmarks/results/
+bash scripts/00_setup.sh            # pinned Zig 0.17.1 into .venv/ (or .tools/zig/)
+bash scripts/05_test_node.sh        # builds every variant and runs every correctness test
+bash scripts/07_bench.sh            # benchmarks, saved to benchmarks/results/
 ```
 
-Every script finds the project root from its own location, writes its log to `logs/`, is safe to re-run, and says when its work is already done.
+Reference data, on a machine that can reach huggingface.co:
+
+```bash
+bash scripts/01_fetch_models.sh     # pinned GGUF and tokenizer files into models/, SHA-256 verified
+bash scripts/02_build_reference.sh  # pinned llama.cpp build, then reference/ for every enabled model
+```
+
+Every script finds the project root from its own location, writes its log to `logs/`, is safe to re-run, resumes where it stopped and says when all its work is already finished.
 
 ## Layout
 
 ```text
 BrowserPrivateLLM/
-├── engine/kernels/       fp16.h, q8_0.c (one source, five builds)
-├── tests/native/         test_kernels.c (native build of the kernels)
-├── tests/node/           common.mjs, test_native_parity.mjs, test_fp16.mjs, test_q8_0.mjs, test_threads.mjs, bench_q8_0.mjs
-├── scripts/              lib.sh, 00_setup.sh, 03_build_engine.sh, 04_test_native.sh, 05_test_node.sh, 07_bench.sh
-├── benchmarks/results/   saved benchmark runs
-├── docs/                 architecture.md, kernels.md, testing.md, roadmap.md, models.md
-├── build/                generated .wasm files (git-ignored)
-└── logs/                 script logs (git-ignored)
+├── engine/kernels/        q8_0.c, fp16.h, status.h, arena.h (one source, five WebAssembly builds + native)
+├── tests/native/          test_kernels.c
+├── tests/node/            common.mjs, pool.mjs, pool_worker.mjs, test_*.mjs, bench_q8_0.mjs
+├── tests/reference/       test_fetch_models.py
+├── tools/reference/       fetch_models.py, bpl_reference.cpp + CMakeLists.txt, build_reference.py,
+│                          qwen3_numpy.py, gguf_inventory.py, tokenizer_corpus.py, make_tiny_qwen3.py, refbin.py
+├── config/                models.json (pinned files), reference_prompts.json
+├── scripts/               lib.sh and the numbered scripts below
+├── benchmarks/results/    saved benchmark runs (text and JSON)
+├── docs/                  see below
+├── models/                downloaded model files (git-ignored)
+├── reference/             generated reference data (git-ignored)
+├── build/                 .wasm files and build/reference/ (git-ignored)
+└── logs/                  script logs (git-ignored)
 ```
 
 | Script | What it does |
 | --- | --- |
-| `00_setup.sh` | Installs the pinned Zig 0.17.1 inside the project (pip, or the ziglang.org tarball) and checks Node.js |
-| `03_build_engine.sh` | Builds the five WebAssembly variants into `build/`; rebuilds only when sources, flags or the compiler version change |
-| `04_test_native.sh` | Builds the kernels for the host CPU and runs the native tests; writes the fixture output for the native-vs-WebAssembly parity test |
-| `05_test_node.sh` | Runs the native tests, then the parity, fp16, Q8_0 and thread tests in Node.js; exits non-zero on any failure |
-| `07_bench.sh` | Single-thread benchmarks on 6.4 MiB and 272 MiB matrices, then 1-8 workers; saves a timestamped result file |
+| `00_setup.sh` | Installs the pinned Zig inside the project and checks Node.js |
+| `01_fetch_models.sh` | Downloads the enabled entries of `config/models.json` with HTTP Range resumption; verifies size and SHA-256; `--only ID,...` and `--include-disabled` |
+| `02_build_reference.sh` | Fetches llama.cpp at the pinned commit, builds `bpl_reference` (system compiler or Zig), runs the tiny-model check, then produces `reference/` for each model; `--models ID,...`, `--threads N`, `--tiny-only` |
+| `03_build_engine.sh` | Builds the five WebAssembly variants into `build/`, with the exact compiler command next to each file; rebuilds only when sources, flags or the compiler change |
+| `04_test_native.sh` | Builds and runs the native kernel tests; writes the fixture for the native-vs-WebAssembly parity test |
+| `05_test_node.sh` | Native tests, then parity, fp16, Q8_0 and thread tests in Node.js, then the offline fetcher test; exits non-zero on any failure |
+| `07_bench.sh` | Single-thread benchmark on every Qwen3-0.6B tensor shape, then 1-8 workers on a 272 MiB matrix |
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md): how the engine, workers, memory and browser app fit together
-- [docs/kernels.md](docs/kernels.md): weight layouts, builds, exports and the numerical guarantees of each kernel
-- [docs/testing.md](docs/testing.md): every correctness gate and how benchmarks are measured
-- [docs/roadmap.md](docs/roadmap.md): the build phases and the test that closes each one
-- [docs/models.md](docs/models.md): which open models follow Qwen3-0.6B, and what each needs from the engine
+- [docs/architecture.md](docs/architecture.md): engine, model runtimes, loading, job dispatch, threads, memory budget
+- [docs/kernels.md](docs/kernels.md): checked API, tensor lifecycle, layouts, builds and their numerical guarantees
+- [docs/testing.md](docs/testing.md): every correctness gate, tolerance types and the benchmark method
+- [docs/reference-data.md](docs/reference-data.md): what phase 2 produces, file formats, how to run it
+- [docs/privacy.md](docs/privacy.md): what the app enforces, what it only observes, storage encryption, documents
+- [docs/models.md](docs/models.md): the model families after Qwen3-0.6B and what each needs
+- [docs/roadmap.md](docs/roadmap.md): the build phases and the gate that closes each one

@@ -1,54 +1,78 @@
 # Architecture
 
-One small WebAssembly module is instantiated once per worker over a single shared memory. The page never computes: a coordinator worker runs the forward pass, compute workers split every matmul, and the page only draws the chat.
+One small WebAssembly module is instantiated once per worker over a single shared memory. The page never computes: a coordinator worker runs the model, compute workers split each job, and the page draws the chat.
 
 ```text
-Page (main thread)            chat UI, streams tokens, picks the build
-   |  prompt / tokens
-Coordinator worker            tokenizer, sampling, forward loop, GGUF loading
+Page (main thread)            chat UI, streams tokens, privacy ledger
+   |  prompt / tokens / cancel
+Coordinator worker            GGUF reader, tokenizer, ModelRuntime, sampling, job dispatch
    |  jobs (generation counter + atomic wait/notify)
-Compute workers 1..N          a slice of rows per matmul, heads in attention
-   \___________ all share one WebAssembly.Memory (wasm32, at most 4 GiB) ___________/
-                stack(s) | static data | scratch | KV cache (fp16) | weights (read-only)
-OPFS                          GGUF files, document index, saved state
+Compute workers 1..N          row ranges of one or more tensors per job; attention heads
+   \__________ all share one WebAssembly.Memory (wasm32, at most 4 GiB) __________/
+     stacks + guards | static data | job control | activations | KV cache | weights (read-only)
+OPFS                          model files, document index, saved state
 ```
+
+## Model runtimes
+
+Each architecture family has its own `ModelRuntime` (Qwen3, Llama, Qwen2, and later others) implementing one interface:
+
+```text
+plan(config)                    -> tensor list, memory plan, job graph for one layer
+prefill(tokens[], pos0)         -> logits of the last position (optionally all positions)
+step(token, pos)                -> logits
+reset(), snapshot(), restore()  KV cache state
+```
+
+`prefill` and `step` are separate entry points from the start: prefill processes many tokens per weight read and step processes one, and the two share kernels, cache layout and tests (single-token prefill must equal `step`).
+
+The runtime is chosen by `general.architecture`, because llama.cpp chooses the RoPE variant in code by architecture (`qwen3` and `qwen2`: NEOX; `llama`: NORM) and no GGUF key stores it. Within a runtime, optional features are detected from which tensors exist, as llama.cpp does: QK-Norm from `attn_q_norm.weight` / `attn_k_norm.weight`, Q/K/V bias from `attn_q.bias` and friends, a separate LM head from `output.weight` (absent means tied to `token_embd.weight`), and Llama 3 frequency scaling from the `rope_freqs.weight` tensor. Sizes come from metadata: layer count, width, head and KV head counts, head size (`attention.key_length`; 128 for Qwen3-0.6B, which is not width / heads), feed-forward width, RMSNorm epsilon, RoPE base, context length. An unknown architecture or a missing required tensor is refused with a message naming it.
 
 ## Loading a model
 
-The GGUF reader lives in the engine, so native tests and the browser run the same code. The coordinator reads the first few MiB of the file (metadata, tokenizer, tensor table) into wasm memory and calls the reader, which checks every tensor's type, shape, offset and alignment and rejects unsupported or malformed files with a clear message. Tensor data then streams from OPFS in 4-8 MiB chunks into a staging area and is moved to its final place, so peak memory stays close to the model size; the whole file is never held in one JavaScript buffer. During that move Q8_0 tensors are repacked into the Rows layout ([kernels.md](kernels.md)); on a 272 MiB matrix both layouts read at about the same speed on one thread, while with two to eight workers the Rows layout is 10-40% faster; the repack runs at about 1.6 GB/s.
+The GGUF reader lives in the engine, so native tests and the browser run the same code.
 
-Every tensor type is read from the file. A Q4_K_M model mixes Q4_K, Q5_K, Q6_K, Q8_0, F16 and F32 tensors depending on the converter, so each needs a kernel or a load-time conversion. Qwen3-0.6B ties its LM head to the token embedding: when `output.weight` is absent the reader aliases it to `token_embd.weight`, whatever that tensor's type.
+- **Validation.** GGUF versions 2 and 3; every count, length, offset and size is checked with overflow-safe arithmetic before use; strings and arrays must lie inside the header; tensor data offsets must be aligned to `general.alignment` (default 32), inside the file and non-overlapping; each tensor's byte size must match its type and shape, and its first dimension must be a multiple of the type's block size. The reference pipeline's `inventory.json` lists exactly these facts for each model, so the reader is tested against it.
+- **Types.** Every tensor's type is read from the file. A Q4_K_M file mixes types: llama.cpp falls back from Q4_K to Q5_0, Q5_K to Q5_1 and Q6_K to Q8_0 for tensors whose row length is not a multiple of 256, so small models also need those kernels. A runtime lists the types it supports and refuses others.
+- **Streaming ingest.** The coordinator reads the header and tensor table, plans memory, then streams each tensor's bytes from OPFS in chunks of a few MiB into the tensor's destination through `bpl_tensor_ingest_q8_0` (and its counterparts for other types). Ingest is transactional and block-aware: a tensor becomes usable only after its last block is validated, and any error leaves it INVALID. The whole file is never held in one JavaScript buffer.
+- **Tied weights.** When `output.weight` is absent, the LM head uses the `token_embd.weight` tensor itself, whatever its type; no copy is made. A tensor is ingested once even when several roles reference it, and invalidating it invalidates every role.
 
-The model configuration is read from GGUF metadata, not hard-coded: layer count, widths, head count, KV head count, head dimension (128 for Qwen3-0.6B, not width / heads), QK-Norm present or not, tied or separate LM head, RoPE type and base, vocabulary and special tokens.
+## Memory budget
+
+The plan is computed before any tensor is ingested, from metadata alone, and the load is refused if it does not fit:
+
+| Item | Lifetime | Qwen3-0.6B (Q8_0, 2,048 tokens) |
+| --- | --- | --- |
+| Weights | Whole session, read-only | 609.8 MiB |
+| KV cache | Session; size = layers x 2 x KV heads x head size x context x element size | 224 MiB at fp16, 448 MiB at f32 |
+| Activations | One layer at a time, reused across layers: residual, normed input, Q/K/V, attention scores for one head block, gate/up, quantised activation | under 2 MiB per token for step; scales with tile size for prefill |
+| LM head output | Per step | 151,936 x 4 B = 594 KiB for full logits |
+| Stacks, guards, job control | Session | about 2 MiB for 8 workers |
+
+The LM head is the largest single matmul (151,936 rows). Greedy decoding needs only the argmax, so each worker reduces its row range to a (best value, index) pair and the coordinator combines them; sampling with temperature computes logits in row chunks and keeps a running maximum and sum for the softmax. Full logits are materialised only for tests and when the caller asks.
+
+## Jobs and dispatch
+
+A job is a list of (tensor, row range, output) parts over one shared quantised activation, so one barrier can cover several tensors. Q, K and V, and gate and up, are separate tensors in GGUF and may even have different types; they are dispatched as one job with several parts, never concatenated into one weight matrix. Rows are split by bytes rather than by count, so tensors of different widths balance across workers. A layer of Qwen3 then needs about five barriers (QKV, attention, output projection, gate+up, down), roughly 140 per token plus the LM head.
 
 ## Threads and the barrier
 
-Per matmul, the coordinator writes the job into a control block in shared memory, sets `done = T`, increments a generation counter and notifies it. Each worker waits on the generation counter in a loop that re-checks the value after every wake-up (a wait can return early), computes its rows, and atomically decrements `done`; the worker that brings it to zero notifies the coordinator. The coordinator spins for at most 200 microseconds, then waits on `done` in a re-checking loop with a timeout. Browsers forbid `Atomics.wait` on the main thread, so the coordinator is itself a worker.
+The coordinator writes the job into a control block in shared memory, sets `done = T`, increments a generation counter and notifies it. Each worker waits on the generation counter in a loop that re-checks the value after every wake-up, starting from the generation current when it joined, computes its parts and decrements `done`; the worker that brings it to zero notifies the coordinator. The coordinator spins for at most 200 microseconds, then waits on `done` in slices, re-checking a FAIL flag and a job deadline between slices. Browsers forbid `Atomics.wait` on the main thread, so the coordinator is itself a worker.
 
-With fused Q/K/V and gate+up matmuls a token needs about five barriers per layer, roughly 140 for Qwen3-0.6B plus the LM head, so barrier cost matters: `07_bench.sh` reports it. The default worker count is chosen by a start-up benchmark, capped at 8, rather than taken blindly from `navigator.hardwareConcurrency`.
+- **Cancel.** A CANCEL flag set before dispatch makes workers skip the job and write nothing.
+- **Failure.** A worker that hits a checked error or an exception sets FAIL with its id and code and notifies; a worker that crashes, exits or hangs is caught by the deadline. Either way the job fails with a clear error, the pool is closed, and a fresh pool can be started.
+- **Worker count.** Chosen by a start-up benchmark, capped at 8, not taken from `navigator.hardwareConcurrency` alone. `07_bench.sh` reports throughput and barrier round-trip time for 1, 2, 4 and 8 workers.
 
 ## Builds selected at run time
 
 | Build | Used when |
 | --- | --- |
-| Scalar, single thread | Any browser; the correctness baseline |
+| SIMD128, threads | Default when the page is cross-origin isolated |
 | SIMD128, single thread | The page is not cross-origin isolated |
-| SIMD128, threads | Default |
-| Relaxed SIMD, threads | The relaxed probe returns the exact answer and a start-up benchmark shows it is faster |
-| Native x86-64 / ARM64 | Parity tests and profiling outside the browser |
+| Relaxed SIMD | It validates, `bpl_probe_matmul` returns the exact results, and the start-up benchmark shows it faster ([kernels.md](kernels.md)) |
+| Scalar | WebAssembly SIMD is unavailable; also the correctness baseline |
+| Native | Parity tests and profiling outside the browser |
 
-## Browser privacy model
+Cross-origin isolation needs COOP and COEP headers on the document. On hosts that cannot set headers, a service worker (coi-serviceworker style) adds them and reloads the page; it cannot apply to the very first load before it is installed, and it is not a substitute for headers set by the server. The app reports whether isolation is active and which build runs.
 
-What is enforced, and where:
-
-| Component | What it does | Limit |
-| --- | --- | --- |
-| CSP `connect-src` | Restricts fetch, XHR, WebSocket, EventSource and beacons to the listed origins | Fixed when the document or worker loads; does not cover DNS prefetch, preconnect or WebRTC |
-| `Connection-Allowlist` | Network-level allowlist for all outbound connections of a context | Shipped in one browser engine so far; a response header, so fixed at load and never changed by script; blocks redirects unless `redirects=allow` is set |
-| Service worker | Answers or refuses every request it intercepts; holds the "offline" switch after the model is stored | Sees only requests in its scope |
-| `PerformanceObserver` | Reports resource timing entries | One per context: each worker runs its own and relays entries to the page |
-| Network ledger | Shows the request activity observed by the above | An observation, not a universal audit |
-
-Both headers are served on the document and on every worker and service-worker script, because each context follows its own response headers. The allowlist names only the app's own origin and the model host, with `redirects=allow` because model hosts redirect to storage URLs. After the model is stored, the service worker refuses all network requests until the user turns the switch off. One service worker handles everything (the COOP/COEP shim on hosts that cannot set headers, the offline switch and request counting), because a scope has only one active service worker. Hosts that cannot set headers cannot set CSP or `Connection-Allowlist` either, so the app reports which protections are active.
-
-Model files are hashed with an incremental SHA-256 as each chunk streams to OPFS (`SubtleCrypto.digest` cannot stream), and compared with the published hash before first use.
+The privacy model is in [privacy.md](privacy.md).
