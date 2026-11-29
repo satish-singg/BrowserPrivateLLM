@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# 05_test_node.sh - runs the correctness tests on the WebAssembly builds in Node.js.
+# Builds first if anything is out of date. Exits non-zero if any check fails.
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+bpl_log_start 05_test_node
+bpl_need_node
+bash "$BPL_ROOT/scripts/03_build_engine.sh"
+
+T="$BPL_ROOT/tests/node"
+echo "--- fp16 conversion (exhaustive)";        node "$T/test_fp16.mjs"
+echo "--- Q8_0 quantiser, repack and matmul";   node "$T/test_q8_0.mjs"
+echo "--- threads (SIMD128 build)";             BPL_BUILD=q8_0_simd_mt node "$T/test_threads.mjs"
+if node -e "process.exit(WebAssembly.validate(require('fs').readFileSync('$BPL_BUILD/q8_0_relaxed_mt.wasm')) ? 0 : 1)"; then
+  echo "--- threads (relaxed-SIMD build)";       BPL_BUILD=q8_0_relaxed_mt node "$T/test_threads.mjs"
+else
+  echo "--- threads (relaxed-SIMD build): skipped, not supported by this Node.js"
+fi
+echo "[05_test_node] All Node tests passed."

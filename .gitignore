@@ -1,0 +1,17 @@
+# Toolchains and environments installed by scripts/00_setup.sh
+.tools/
+.venv/
+node_modules/
+
+# Build outputs and logs
+build/
+logs/
+
+# Model files (fetched or provided locally)
+models/
+*.gguf
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
