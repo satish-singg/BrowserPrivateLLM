@@ -35,11 +35,11 @@ The GGUF reader lives in the engine, so native tests and the browser run the sam
 - **Validation.** GGUF versions 2 and 3; every count, length, offset and size is checked with overflow-safe arithmetic before use; strings and arrays must lie inside the header; tensor data offsets must be aligned to `general.alignment` (default 32), inside the file and non-overlapping; each tensor's byte size must match its type and shape, and its first dimension must be a multiple of the type's block size. The reference pipeline's `inventory.json` lists exactly these facts for each model, so the reader is tested against it.
 - **Types.** Every tensor's type is read from the file. A Q4_K_M file mixes types: llama.cpp falls back from Q4_K to Q5_0, Q5_K to Q5_1 and Q6_K to Q8_0 for tensors whose row length is not a multiple of 256, so small models also need those kernels. A runtime lists the types it supports and refuses others.
 - **Streaming ingest.** The coordinator reads the header and tensor table, plans memory, then streams each tensor's bytes from OPFS in chunks of a few MiB into the tensor's destination through `bpl_tensor_ingest_q8_0` (and its counterparts for other types). Ingest is transactional and block-aware: a tensor becomes usable only after its last block is validated, and any error leaves it INVALID. The whole file is never held in one JavaScript buffer.
-- **Tied weights.** When `output.weight` is absent, the LM head uses the `token_embd.weight` tensor itself, whatever its type; no copy is made. A tensor is ingested once even when several roles reference it, and invalidating it invalidates every role.
+- **Tied weights.** Tying is a property of the runtime, not a parser rule: a runtime that supports a tied head (Qwen3 0.6B and 1.7B, Llama 3.2 1B, SmolLM2) uses the `token_embd.weight` tensor itself as the LM head when `output.weight` is absent, whatever its type, with no copy; a runtime that expects a separate head (DeepSeek-R1-Distill-Qwen-1.5B) refuses a file without one as incomplete. A tensor is ingested once even when several roles reference it, and invalidating it invalidates every role.
 
 ## Memory budget
 
-The plan is computed before any tensor is ingested, from metadata alone, and the load is refused if it does not fit:
+The plan is computed before any tensor is ingested, from metadata alone, and the load is refused if it does not fit. The 4 GiB figure is the wasm32 address-space ceiling, not memory a browser promises: the loader grows memory in steps and handles each failure explicitly (initial allocation, `memory.grow`, worker instantiation, OPFS quota), and on mobile a tab can be killed over its budget without any failure being reported, which is why mobile devices are not a target until measured.
 
 | Item | Lifetime | Qwen3-0.6B (Q8_0, 2,048 tokens) |
 | --- | --- | --- |
@@ -48,6 +48,7 @@ The plan is computed before any tensor is ingested, from metadata alone, and the
 | Activations | One layer at a time, reused across layers: residual, normed input, Q/K/V, attention scores for one head block, gate/up, quantised activation | under 2 MiB per token for step; scales with tile size for prefill |
 | LM head output | Per step | 151,936 x 4 B = 594 KiB for full logits |
 | Stacks, guards, job control | Session | about 2 MiB for 8 workers |
+| Load staging | During load only | one transport chunk (a few MiB) plus one partial block; the GGUF file is never held whole, and both layouts are written straight into the tensor's final place, so peak memory while loading is the plan above plus the staging chunk |
 
 The LM head is the largest single matmul (151,936 rows). Greedy decoding needs only the argmax, so each worker reduces its row range to a (best value, index) pair and the coordinator combines them; sampling with temperature computes logits in row chunks and keeps a running maximum and sum for the softmax. Full logits are materialised only for tests and when the caller asks.
 
@@ -59,9 +60,12 @@ A job is a list of (tensor, row range, output) parts over one shared quantised a
 
 The coordinator writes the job into a control block in shared memory, sets `done = T`, increments a generation counter and notifies it. Each worker waits on the generation counter in a loop that re-checks the value after every wake-up, starting from the generation current when it joined, computes its parts and decrements `done`; the worker that brings it to zero notifies the coordinator. The coordinator spins for at most 200 microseconds, then waits on `done` in slices, re-checking a FAIL flag and a job deadline between slices. Browsers forbid `Atomics.wait` on the main thread, so the coordinator is itself a worker.
 
-- **Cancel.** A CANCEL flag set before dispatch makes workers skip the job and write nothing.
-- **Failure.** A worker that hits a checked error or an exception sets FAIL with its id and code and notifies; a worker that crashes, exits or hangs is caught by the deadline. Either way the job fails with a clear error, the pool is closed, and a fresh pool can be started.
-- **Worker count.** Chosen by a start-up benchmark, capped at 8, not taken from `navigator.hardwareConcurrency` alone. `07_bench.sh` reports throughput and barrier round-trip time for 1, 2, 4 and 8 workers.
+- **Partitions.** The coordinator validates a job's row boundaries before publishing it: T + 1 non-decreasing integers from 0 to the tensor's row count, so no row is skipped or computed twice; empty ranges are allowed.
+- **Tiles and heartbeat.** Each worker computes its range in tiles (256 rows by default) and increments a shared progress counter after each tile.
+- **Cancel.** Any thread that shares the memory can set the CANCEL flag at any time, including while a job runs (the Stop button); workers stop at their next tile boundary and the job returns as cancelled. A cancelled job's output is incomplete and is discarded.
+- **Failure.** A worker that hits a checked error or an exception sets FAIL with its id and code and notifies. A worker that crashes, exits or hangs stops the heartbeat; the coordinator fails the job when progress has not moved for the stall timeout, so a long job on a busy or throttled machine is not mistaken for a dead worker. Either way the job fails with a clear error, the pool is closed, and a fresh pool can be started.
+- **Worker count.** Chosen by a start-up benchmark, capped at 8, not taken from `navigator.hardwareConcurrency` alone.
+- **Memory.** The control block and worker stacks sit right after `__heap_base`, and the arena of the checked calls starts after them, so no tensor, activation or output can be placed on a stack. `07_bench.sh` reports throughput and barrier round-trip time for 1, 2, 4 and 8 workers.
 
 ## Builds selected at run time
 
@@ -69,7 +73,7 @@ The coordinator writes the job into a control block in shared memory, sets `done
 | --- | --- |
 | SIMD128, threads | Default when the page is cross-origin isolated |
 | SIMD128, single thread | The page is not cross-origin isolated |
-| Relaxed SIMD | It validates, `bpl_probe_matmul` returns the exact results, and the start-up benchmark shows it faster ([kernels.md](kernels.md)) |
+| Relaxed SIMD | It validates, `bpl_probe_matmul` returns the exact results, and the start-up benchmark (warm-up, several windows, a 10 % margin) shows it faster; the choice holds for the model session ([kernels.md](kernels.md)) |
 | Scalar | WebAssembly SIMD is unavailable; also the correctness baseline |
 | Native | Parity tests and profiling outside the browser |
 

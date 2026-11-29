@@ -6,10 +6,12 @@ The first target model is Qwen3-0.6B. The kernels are C (`wasm_simd128.h` intrin
 
 ## Current state
 
-- **Q8_0 kernel package.** A checked API over unchecked fast kernels: every call validates its buffers against the memory arena, rejects overlapping buffers, and only runs on tensors that were fully and correctly ingested. Scalar, SIMD128 and relaxed-SIMD builds, single-threaded and on shared memory, plus a native build. A persistent worker pool with cancel, failure detection and per-worker stacks.
-- **Reference pipeline.** Pinned model files, a pinned llama.cpp build with a dump tool, a float64 Qwen3 reference on the dequantized weights, a GGUF inventory and a 2,213-string tokenizer corpus with Hugging Face oracle ids. It runs offline on a synthetic tiny Qwen3 model and, on a machine that reaches Hugging Face, on the real models.
+- **Q8_0 kernel package.** Numerics that follow ggml exactly where ggml is exact: activations quantised with fp16 scales by any of the three quantisers in the pinned ggml, checked against ggml's own code. A checked API over unchecked fast kernels: every call validates bounds, alignment, overlap of every pair of buffers, activation values and the tensor descriptor, and only runs on tensors that were fully and correctly ingested. Scalar, SIMD128 and relaxed-SIMD builds, single-threaded and on shared memory, plus a native build. A persistent worker pool with validated partitions, cancellation while a job runs, failure detection and guarded per-worker stacks.
+- **Reference pipeline.** Pinned model files, a pinned llama.cpp build with a dump tool, a float64 Qwen3 reference on the dequantized weights with scale-sensitive cross-checks, a GGUF inventory and a 2,213-string tokenizer corpus with Hugging Face oracle ids. Every step is recorded with the hashes of its inputs, scripts and outputs. It runs offline on a synthetic tiny Qwen3 model and, on a machine that reaches Hugging Face, on the real models.
 
-The tokenizer, GGUF reader, forward pass and browser app follow the phases in [docs/roadmap.md](docs/roadmap.md).
+No model runs end to end yet: the tokenizer, GGUF reader, forward pass and browser app are the next phases. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`).
+
+The phases are in [docs/roadmap.md](docs/roadmap.md).
 
 ## Quick start
 
@@ -37,12 +39,13 @@ Every script finds the project root from its own location, writes its log to `lo
 ```text
 BrowserPrivateLLM/
 ├── engine/kernels/        q8_0.c, fp16.h, status.h, arena.h (one source, five WebAssembly builds + native)
-├── tests/native/          test_kernels.c
+├── tests/native/          test_kernels.c, test_arena_tu.c
 ├── tests/node/            common.mjs, pool.mjs, pool_worker.mjs, test_*.mjs, bench_q8_0.mjs
 ├── tests/reference/       test_fetch_models.py
 ├── tools/reference/       fetch_models.py, bpl_reference.cpp + CMakeLists.txt, build_reference.py,
 │                          qwen3_numpy.py, gguf_inventory.py, tokenizer_corpus.py, make_tiny_qwen3.py, refbin.py
 ├── config/                models.json (pinned files), reference_prompts.json
+├── .github/workflows/     test.yml
 ├── scripts/               lib.sh and the numbered scripts below
 ├── benchmarks/results/    saved benchmark runs (text and JSON)
 ├── docs/                  see below
@@ -58,9 +61,9 @@ BrowserPrivateLLM/
 | `01_fetch_models.sh` | Downloads the enabled entries of `config/models.json` with HTTP Range resumption; verifies size and SHA-256; `--only ID,...` and `--include-disabled` |
 | `02_build_reference.sh` | Fetches llama.cpp at the pinned commit, builds `bpl_reference` (system compiler or Zig), runs the tiny-model check, then produces `reference/` for each model; `--models ID,...`, `--threads N`, `--tiny-only` |
 | `03_build_engine.sh` | Builds the five WebAssembly variants into `build/`, with the exact compiler command next to each file; rebuilds only when sources, flags or the compiler change |
-| `04_test_native.sh` | Builds and runs the native kernel tests; writes the fixture for the native-vs-WebAssembly parity test |
-| `05_test_node.sh` | Native tests, then parity, fp16, Q8_0 and thread tests in Node.js, then the offline fetcher test; exits non-zero on any failure |
-| `07_bench.sh` | Single-thread benchmark on every Qwen3-0.6B tensor shape, then 1-8 workers on a 272 MiB matrix |
+| `04_test_native.sh` | Builds and runs the native kernel tests, including a host in a separate translation unit; writes the fixture for the native-vs-WebAssembly parity test |
+| `05_test_node.sh` | Native tests, then parity, fp16, Q8_0 and thread tests in Node.js, the Q8_0 parity test against the pinned ggml (when `build/reference/` exists), then the offline fetcher test; exits non-zero on any failure |
+| `07_bench.sh` | Single-thread benchmark on every Qwen3-0.6B tensor shape (synthetic, and real tensors when the model is present), then 1-8 workers on a 272 MiB matrix |
 
 ## Documentation
 
