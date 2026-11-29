@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 00_setup.sh - installs the pinned Zig toolchain inside the project and checks Node.js.
+# 00_setup.sh - installs the pinned Zig toolchain inside the project, and Node.js 22 LTS into .tools/node/
+# when the machine has no Node.js 18 or newer (no sudo needed).
 # Order of attempts: an existing project copy, then pip (ziglang==<pinned>) into .venv/,
 # then the official tarball from ziglang.org into .tools/zig/, verified against the SHA-256 that
 # ziglang.org publishes before it is extracted. Platforms with a tarball fallback: Linux x86-64 and
@@ -40,6 +41,37 @@ else
   echo "[00_setup] Zig ready: $ZIG ($($ZIG version))"
 fi
 
+# Node.js: use the system one if it is 18 or newer, otherwise install the latest Node.js 22 LTS release
+# from nodejs.org into .tools/node/ (no sudo), verified against nodejs.org's SHASUMS256.txt.
+node_ok() { command -v node >/dev/null 2>&1 && (( $(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0) >= 18 )); }
+if node_ok; then
+  echo "[00_setup] Node.js $(node -v) already available ($(command -v node))."
+else
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64)  NPLAT="linux-x64";    NEXT="tar.xz" ;;
+    Linux-aarch64) NPLAT="linux-arm64";  NEXT="tar.xz" ;;
+    Darwin-arm64)  NPLAT="darwin-arm64"; NEXT="tar.gz" ;;
+    Darwin-x86_64) NPLAT="darwin-x64";   NEXT="tar.gz" ;;
+    *) echo "[00_setup] No Node.js build for $(uname -s)-$(uname -m); install Node.js 18+ by hand into $BPL_TOOLS/node/."; exit 1 ;;
+  esac
+  DIST="${BPL_NODE_DIST:-https://nodejs.org/dist/latest-v22.x}"
+  mkdir -p "$BPL_TOOLS"
+  echo "[00_setup] Installing Node.js 22 LTS ($NPLAT) from $DIST into $BPL_TOOLS/node"
+  curl -fsSL -o "$BPL_TOOLS/node-SHASUMS256.txt" "$DIST/SHASUMS256.txt"
+  read -r NSHA NFILE < <(grep -E "  node-v[0-9.]+-$NPLAT\.$NEXT\$" "$BPL_TOOLS/node-SHASUMS256.txt" | head -1)
+  [[ -n "${NFILE:-}" ]] || { echo "[00_setup] $NPLAT.$NEXT not listed in $DIST/SHASUMS256.txt"; exit 1; }
+  curl -fL -C - -o "$BPL_TOOLS/$NFILE" "$DIST/$NFILE"
+  GOT="$( (sha256sum "$BPL_TOOLS/$NFILE" 2>/dev/null || shasum -a 256 "$BPL_TOOLS/$NFILE") | cut -d' ' -f1)"
+  if [[ "$GOT" != "$NSHA" ]]; then
+    echo "[00_setup] SHA-256 mismatch for $NFILE: published $NSHA, downloaded $GOT. Not extracting."
+    mv "$BPL_TOOLS/$NFILE" "$BPL_TOOLS/$NFILE.bad"; exit 1
+  fi
+  rm -rf "$BPL_TOOLS/node.tmp" && mkdir -p "$BPL_TOOLS/node.tmp"
+  tar -xf "$BPL_TOOLS/$NFILE" -C "$BPL_TOOLS/node.tmp" --strip-components=1
+  rm -rf "$BPL_TOOLS/node" && mv "$BPL_TOOLS/node.tmp" "$BPL_TOOLS/node" && rm -f "$BPL_TOOLS/$NFILE"
+  export PATH="$BPL_TOOLS/node/bin:$PATH"
+  echo "[00_setup] $NFILE verified (sha256 $GOT); Node.js $(node -v) installed. The project's scripts use it automatically."
+fi
 bpl_need_node
 echo "[00_setup] Node.js $(node -v) OK."
 echo "[00_setup] All setup work is finished."

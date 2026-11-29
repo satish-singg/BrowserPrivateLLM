@@ -10,6 +10,8 @@ BPL_VENV="$BPL_ROOT/.venv"
 BPL_BUILD="$BPL_ROOT/build"
 BPL_LOGS="$BPL_ROOT/logs"
 mkdir -p "$BPL_LOGS"
+# A Node.js installed by 00_setup.sh inside the project takes precedence over the system one.
+if [[ -x "$BPL_TOOLS/node/bin/node" ]]; then export PATH="$BPL_TOOLS/node/bin:$PATH"; fi
 
 # bpl_log_start <script-name>: tee all further output to logs/<name>_<timestamp>.log
 bpl_log_start() {
@@ -31,7 +33,7 @@ bpl_zig() {
 }
 
 bpl_need_node() {
-  command -v node >/dev/null 2>&1 || { echo "Node.js 18 or newer is required (node not found)." >&2; return 1; }
+  command -v node >/dev/null 2>&1 || { echo "Node.js 18 or newer is required (node not found). Run: bash $BPL_ROOT/scripts/00_setup.sh" >&2; return 1; }
   local major; major="$(node -p 'process.versions.node.split(".")[0]')"
   (( major >= 18 )) || { echo "Node.js 18 or newer is required (found $(node -v))." >&2; return 1; }
 }

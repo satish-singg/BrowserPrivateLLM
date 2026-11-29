@@ -7,6 +7,9 @@ Two passes over the same token sequence (prompt plus generated tokens, teacher-f
             CPU backend does for that weight type (Q8_0 blocks of 32 with fp16 scales and the detected
             rounding policy for Q8_0/Q4_0/Q5_0 weights; Q8_K blocks of 256 for k-quants; fp16 for F16
             weights). Saved as OUT_q8emu.npy. It isolates activation quantisation from everything else.
+  emulated_float32  the emulated pass with every activation in float32, as llama.cpp computes (diagnostic,
+            reported only): if it is much closer to llama.cpp than the float64 emulated pass, the remaining
+            gap is float32 rounding amplified through the layers, not an implementation difference.
 For each pass and each stored full-logit row: relative L2 error ||z_llama - z_ref|| / ||z_ref||,
 KL(P_ref || P_llama) of the softmax at temperature 1 (natural log), cosine, max |difference| / std(z_ref);
 greedy agreement and top-5 overlap on every row; and the worst row with its position.
@@ -110,60 +113,73 @@ VEC_DOT = {QT.Q8_0: act_q8_0, QT.Q4_0: act_q8_0, QT.Q5_0: act_q8_0, QT.Q4_1: act
 CACHE = {}
 
 
-def wcached(name):
-    if name not in CACHE:
-        CACHE[name] = w(name)
-    return CACHE[name]
+def wcached(name, dt):
+    if (name, dt) not in CACHE:
+        CACHE[(name, dt)] = w(name, dt)
+    return CACHE[(name, dt)]
 
 
-def forward(emulate):
+def forward(emulate, dt=np.float64):
+    """dt = np.float32 runs every activation in float32, as llama.cpp does (diagnostic pass)."""
     def mm(h, name):
         if emulate:
             fn = VEC_DOT.get(T[name].tensor_type)
             if fn is None:
                 raise SystemExit(f"no activation emulation for {T[name].tensor_type.name} ({name})")
-            h = fn(h)
-        return h @ wcached(name).T
+            h = fn(h).astype(dt)
+        return h @ wcached(name, dt).T
 
-    x = w("token_embd.weight", np.float32)[seq].astype(np.float64)
+    def rms(x, g):
+        return (x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + dt(EPS)) * g).astype(dt)
+
+    def rope(x, pos):
+        half = HD // 2
+        inv = BASE ** (-np.arange(half, dtype=np.float64) * 2 / HD)
+        ang = pos[:, None] * inv[None, :]
+        c, s_ = np.cos(ang)[:, None, :].astype(dt), np.sin(ang)[:, None, :].astype(dt)
+        x1, x2 = x[..., :half], x[..., half:]
+        return np.concatenate([x1 * c - x2 * s_, x2 * c + x1 * s_], axis=-1)
+
+    x = w("token_embd.weight", np.float32)[seq].astype(dt)
     mask = np.triu(np.full((n, n), -np.inf), 1)
     for i in range(L):
         p = f"blk.{i}."
-        h = rms(x, w(p + "attn_norm.weight"))
+        h = rms(x, w(p + "attn_norm.weight", dt))
         q = mm(h, p + "attn_q.weight").reshape(n, NH, HD)
         k = mm(h, p + "attn_k.weight").reshape(n, NKV, HD)
         v = mm(h, p + "attn_v.weight").reshape(n, NKV, HD)
         if p + "attn_q_norm.weight" in T:
-            q, k = rms(q, w(p + "attn_q_norm.weight")), rms(k, w(p + "attn_k_norm.weight"))
+            q, k = rms(q, w(p + "attn_q_norm.weight", dt)), rms(k, w(p + "attn_k_norm.weight", dt))
         q, k = rope(q, pos), rope(k, pos)
         g = NH // NKV
-        att = np.empty((n, NH, HD))
+        att = np.empty((n, NH, HD), dt)
         for hh in range(NH):
-            s_ = q[:, hh] @ k[:, hh // g].T / np.sqrt(HD) + mask
+            s_ = (q[:, hh] @ k[:, hh // g].T * dt(1 / np.sqrt(HD)) + mask).astype(dt)
             s_ = np.exp(s_ - s_.max(axis=1, keepdims=True))
             att[:, hh] = (s_ / s_.sum(axis=1, keepdims=True)) @ v[:, hh // g]
         x = x + mm(att.reshape(n, NH * HD), p + "attn_output.weight")
-        h = rms(x, w(p + "ffn_norm.weight"))
+        h = rms(x, w(p + "ffn_norm.weight", dt))
         gt, up = mm(h, p + "ffn_gate.weight"), mm(h, p + "ffn_up.weight")
-        x = x + mm(gt / (1 + np.exp(-gt)) * up, p + "ffn_down.weight")
-        for name in list(CACHE):
-            if name.startswith(p):
-                del CACHE[name]
-    x = rms(x, w("output_norm.weight"))
+        x = x + mm((gt / (1 + np.exp(-gt)) * up).astype(dt), p + "ffn_down.weight")
+        for key in list(CACHE):
+            if key[0].startswith(p):
+                del CACHE[key]
+    x = rms(x, w("output_norm.weight", dt))
     head = T["output.weight"] if "output.weight" in T else T["token_embd.weight"]
     if emulate:
-        x = VEC_DOT[head.tensor_type](x)
+        x = VEC_DOT[head.tensor_type](x).astype(dt)
     V = int(head.shape[1])
     out = np.empty((n, V), np.float32)
     CH = 16384
     for r0 in range(0, V, CH):
-        rows = gguf.quants.dequantize(head.data[r0:r0 + CH], head.tensor_type).astype(np.float64)
+        rows = gguf.quants.dequantize(head.data[r0:r0 + CH], head.tensor_type).astype(dt)
         out[:, r0:r0 + CH] = (x @ rows.T).astype(np.float32)
     return out
 
 
 logits = forward(False)
 logits_emu = forward(True)
+logits_emu32 = forward(True, np.float32)
 np.save(a.out, logits)
 np.save(a.out.removesuffix(".npy") + "_q8emu.npy", logits_emu)
 
@@ -206,7 +222,7 @@ def metrics(lg):
 
 rep = {"rows": n, "full_rows": len(full), "tied_head": "output.weight" not in T, "activation_policy": a.policy,
        "kl_direction": "KL(P_float64_reference || P_llama.cpp), temperature 1, natural log",
-       "exact": metrics(logits), "emulated": metrics(logits_emu)}
+       "exact": metrics(logits), "emulated": metrics(logits_emu), "emulated_float32": metrics(logits_emu32)}
 print(json.dumps(rep))
 if a.report:
     json.dump(rep, open(a.report, "w"), indent=1)

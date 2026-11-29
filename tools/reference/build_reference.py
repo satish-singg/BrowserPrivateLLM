@@ -191,10 +191,11 @@ def main():
                 finally:
                     if os.path.exists(rj):
                         rep = json.load(open(rj))
-                        ex, em = rep["exact"], rep["emulated"]
+                        ex, em, e32 = rep["exact"], rep["emulated"], rep["emulated_float32"]
                         print(f"    {n}: exact rel L2 {ex['max_rel_l2']:.4f} (median {ex['median_rel_l2']:.4f}, worst row {ex['worst_row']}) "
                               f"cos {ex['min_cosine']:.4f} greedy {ex['greedy_agreement']:.3f} | emulated rel L2 {em['max_rel_l2']:.2e} "
-                              f"cos {em['min_cosine']:.6f} KL {em['max_kl']:.1e} greedy {em['greedy_agreement']:.3f}")
+                              f"cos {em['min_cosine']:.6f} KL {em['max_kl']:.1e} greedy {em['greedy_agreement']:.3f} (worst row {em['worst_row']}) "
+                              f"| emulated f32 rel L2 {e32['max_rel_l2']:.2e} cos {e32['min_cosine']:.6f} (worst row {e32['worst_row']})")
             step(sdir, f"float64_reference_{n}", {**minp, "llama_output": sha_file(bin_n), "policy": policy},
                  [script("qwen3_numpy.py"), script("refbin.py")], [npy, npy.removesuffix(".npy") + "_q8emu.npy", rj], deq)
 
