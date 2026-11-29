@@ -9,18 +9,36 @@ For each model, into reference/<id>/:
   kv_f16/<prompt>.bin       same as batch with an f16 KV cache, to show what f16 KV changes
   deq/<prompt>.npy          float64 forward pass on dequantized weights, f32 logits for every row
   deq/<prompt>.json         how far llama.cpp is from the float64 reference
-  summary.json              versions, machine, prompts, generated text, all metrics
+  summary.json              versions, machine, quantiser policy, prompts, generated text, all metrics
+  steps/<step>.json         one manifest per step (see below)
 and, per tokenizer, into reference/tokenizer/<tokenizer id>/:
-  corpus.tsv, hf.tsv (oracle ids), llama_<model id>.tsv, fixture.jsonl (text + expected ids),
-  report_<model id>.json (where llama.cpp's tokenizer disagrees with the oracle)
+  corpus.tsv, corpus_nfc.tsv, hf.tsv (oracle ids), llama_<model>.tsv, llama_nfc_<model>.tsv,
+  fixture.jsonl (text + expected ids), report_<model>.json
 
-Every step is skipped when its output exists with a stamp matching its inputs, so the script resumes.
+Integrity and resumption
+  * Every model file is hashed again before use and must match its pin in config/models.json.
+  * Each step has a manifest with the hashes of its inputs, the scripts and binary that produce it, and
+    every output file. A step is skipped only when that key is unchanged AND every recorded output still
+    exists with its recorded hash; otherwise it runs again.
+Gates
+  * A step that fails a gate (the float64 cross-check bounds, a GGUF inventory problem, a tokenizer
+    disagreement that is not explained) is recorded, the remaining steps still run, and the script exits
+    with status 1 at the end, listing every failure. Failed steps are not stamped, so they run again.
+  * Tokenizer policy: the Hugging Face tokenizer is the oracle. A string on which llama.cpp disagrees is
+    "explained" when llama.cpp gives the oracle's ids for the NFC-normalised text (the Hugging Face
+    tokenizer normalises to NFC, llama.cpp does not); any other disagreement fails the gate.
+
 Usage: build_reference.py ROOT BPL_REFERENCE_BIN LLAMA_DIR [--models ID,...] [--tiny] [--threads N]
 """
-import argparse, hashlib, json, os, platform, subprocess, sys, time
+import argparse, hashlib, json, os, platform, subprocess, sys, time, unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+FAILURES = []
+
+
+class GateFailure(Exception):
+    pass
 
 
 def sha_file(p):
@@ -31,21 +49,48 @@ def sha_file(p):
     return h.hexdigest()
 
 
-def step(stamp, key, label, fn):
-    if os.path.exists(stamp) and open(stamp).read() == key:
-        print(f"  {label}: already done")
-        return False
+def script(name):
+    return os.path.join(HERE, name)
+
+
+def step(sdir, name, inputs, scripts, outputs, fn, extra=""):
+    """inputs: {label: sha256}; scripts: paths whose content defines the step; outputs: paths it writes."""
+    key = hashlib.sha256(json.dumps({"inputs": inputs, "scripts": {os.path.basename(s): sha_file(s) for s in scripts},
+                                     "extra": extra}, sort_keys=True).encode()).hexdigest()
+    man = os.path.join(sdir, name + ".json")
+    if os.path.exists(man):
+        try:
+            m = json.load(open(man))
+            if m.get("key") == key and all(os.path.exists(p) and sha_file(p) == h for p, h in m["outputs"].items()):
+                print(f"  {name}: already done")
+                return
+        except (ValueError, KeyError):
+            pass
     t0 = time.time()
-    fn()
-    with open(stamp, "w") as f:
-        f.write(key)
-    print(f"  {label}: done in {time.time() - t0:.1f} s")
-    return True
+    try:
+        fn()
+    except GateFailure as e:
+        FAILURES.append(f"{name}: {e}")
+        print(f"  {name}: FAILED: {e}")
+        if os.path.exists(man):
+            os.remove(man)
+        return
+    missing = [p for p in outputs if not os.path.exists(p)]
+    if missing:
+        FAILURES.append(f"{name}: outputs missing: {', '.join(missing)}")
+        print(f"  {name}: FAILED: outputs missing")
+        return
+    json.dump({"step": name, "key": key, "inputs": inputs, "outputs": {p: sha_file(p) for p in outputs},
+               "finished": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, open(man, "w"), indent=1)
+    print(f"  {name}: done in {time.time() - t0:.1f} s")
 
 
-def run(cmd):
+def run(cmd, gate=False):
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
+        msg = (r.stdout.strip().splitlines() or r.stderr.strip().splitlines() or ["(no output)"])[-1]
+        if gate:
+            raise GateFailure(msg)
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)
         raise SystemExit(f"command failed ({r.returncode}): {' '.join(cmd[:3])} ...")
@@ -61,87 +106,118 @@ def main():
     ap.add_argument("--tiny", action="store_true")
     ap.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 4))
     a = ap.parse_args()
+    if a.threads < 1:
+        raise SystemExit("--threads must be at least 1")
     root, py = a.root, sys.executable
     cfg = json.load(open(os.path.join(root, "config", "models.json")))
     pcfg = json.load(open(os.path.join(root, "config", "reference_prompts.json")))
-    tool_key = sha_file(a.bin) + sha_file(__file__) + cfg["llama_cpp"]["commit"]
+    tool = {"bpl_reference": sha_file(a.bin), "llama_cpp": cfg["llama_cpp"]["commit"]}
     by_id = {m["id"]: m for m in cfg["models"]}
 
     jobs = []
     if a.tiny:
         tdir = os.path.join(root, "reference", "tiny-qwen3")
-        os.makedirs(tdir, exist_ok=True)
+        os.makedirs(os.path.join(tdir, "steps"), exist_ok=True)
         path = os.path.join(tdir, "tiny-qwen3.gguf")
-        step(path + ".stamp", sha_file(os.path.join(HERE, "make_tiny_qwen3.py")), "tiny-qwen3: write synthetic model",
-             lambda: run([py, os.path.join(HERE, "make_tiny_qwen3.py"), a.llama_dir, path]))
-        jobs.append(("tiny-qwen3", path, path.removesuffix(".gguf") + ".tokenizer.json"))
+        step(os.path.join(tdir, "steps"), "write_tiny_model", {}, [script("make_tiny_qwen3.py")],
+             [path, path.removesuffix(".gguf") + ".tokenizer.json"],
+             lambda: run([py, script("make_tiny_qwen3.py"), a.llama_dir, path]))
+        jobs.append(("tiny-qwen3", path, path.removesuffix(".gguf") + ".tokenizer.json", "tiny-qwen3"))
     wanted = [s for s in a.models.split(",") if s] or ([] if a.tiny else [m["id"] for m in cfg["models"] if m["enabled"] and m["role"] == "chat"])
     for mid in wanted:
         m = by_id.get(mid) or sys.exit(f"unknown model id {mid}")
         f = m["files"][0]
         path = os.path.join(root, "models", mid, f["path"])
-        if not (os.path.exists(path) and os.path.exists(path + ".verified")):
-            sys.exit(f"{mid}: {path} is missing or unverified. Run: bash {root}/scripts/01_fetch_models.sh --only {mid},{m.get('tokenizer', '')}")
+        fetch = f"bash {root}/scripts/01_fetch_models.sh --only {mid},{m.get('tokenizer', '')}".rstrip(",")
+        if not os.path.exists(path):
+            sys.exit(f"{mid}: {path} is missing. Run: {fetch}")
+        print(f"[reference] verifying {mid}/{f['path']} ...", flush=True)
+        if sha_file(path) != f["sha256"]:
+            sys.exit(f"{mid}: {path} does not have the pinned SHA-256 {f['sha256']}. Delete it and run: {fetch}")
         tok = None
         if m.get("tokenizer"):
+            tm = by_id[m["tokenizer"]]
             tok = os.path.join(root, "models", m["tokenizer"], "tokenizer.json")
-            if not os.path.exists(tok + ".verified"):
-                sys.exit(f"{mid}: tokenizer {tok} is missing. Run: bash {root}/scripts/01_fetch_models.sh --only {m['tokenizer']}")
-        jobs.append((mid, path, tok))
+            tpin = next(x["sha256"] for x in tm["files"] if x["path"] == "tokenizer.json")
+            if not os.path.exists(tok) or sha_file(tok) != tpin:
+                sys.exit(f"{mid}: tokenizer {tok} is missing or not the pinned file. Run: bash {root}/scripts/01_fetch_models.sh --only {m['tokenizer']}")
+        jobs.append((mid, path, tok, m.get("tokenizer") or mid))
 
-    for mid, path, tok in jobs:
+    for mid, path, tok, tok_id in jobs:
         print(f"[reference] {mid}")
         out = os.path.join(root, "reference", mid)
-        for d in ("batch", "single", "kv_f16", "deq"):
+        sdir = os.path.join(out, "steps")
+        for d in ("batch", "single", "kv_f16", "deq", "steps"):
             os.makedirs(os.path.join(out, d), exist_ok=True)
-        mkey = (by_id[mid]["files"][0]["sha256"] if mid in by_id else sha_file(path)) + tool_key
-        step(os.path.join(out, "inventory.stamp"), mkey, "GGUF inventory",
-             lambda: run([py, os.path.join(HERE, "gguf_inventory.py"), a.llama_dir, path, os.path.join(out, "inventory.json")]))
+        model_sha = sha_file(path)
+        minp = {"model": model_sha, **tool}
+
+        inv = os.path.join(out, "inventory.json")
+        step(sdir, "gguf_inventory", minp, [script("gguf_inventory.py")], [inv],
+             lambda: run([py, script("gguf_inventory.py"), a.llama_dir, path, inv], gate=True))
 
         ptsv = os.path.join(out, "prompts.tsv")
-        names = []
-        with open(ptsv, "w") as f:
-            for p in pcfg["prompts"]:
-                text = pcfg["chat_template"].replace("{text}", p["text"]) if p["chat"] else p["text"]
-                f.write(f"{p['name']}\t{1 if p['chat'] else 0}\t0\t{text.encode().hex()}\n")
-                names.append(p["name"])
+        names, lines = [], []
+        for p in pcfg["prompts"]:
+            text = pcfg["chat_template"].replace("{text}", p["text"]) if p["chat"] else p["text"]
+            lines.append(f"{p['name']}\t{1 if p['chat'] else 0}\t0\t{text.encode().hex()}\n")
+            names.append(p["name"])
+        open(ptsv, "w").write("".join(lines))
         first = os.path.join(out, "first_prompt.tsv")
-        with open(first, "w") as f:
-            f.write(open(ptsv).readline())
-        pkey = mkey + hashlib.sha256(open(ptsv, "rb").read()).hexdigest() + json.dumps(pcfg, sort_keys=True)
+        open(first, "w").write(lines[0])
+        pinp = {**minp, "prompts": hashlib.sha256(json.dumps(pcfg, sort_keys=True).encode()).hexdigest()}
         gen = [a.bin, "generate", "--model", path, "--steps", str(pcfg["steps"]), "--full", str(pcfg["full_logit_rows"]),
                "--topk", str(pcfg["topk"]), "--threads", str(a.threads)]
-        step(os.path.join(out, "batch.stamp"), pkey, f"llama.cpp greedy runs, {len(names)} prompts",
-             lambda: run(gen + ["--prompts", ptsv, "--out", os.path.join(out, "batch")]))
-        step(os.path.join(out, "single.stamp"), pkey, "single-token prefill run",
+        bins = lambda d, ns: [os.path.join(out, d, n + ".bin") for n in ns]  # noqa: E731
+        step(sdir, "llama_batch", pinp, [], bins("batch", names), lambda: run(gen + ["--prompts", ptsv, "--out", os.path.join(out, "batch")]))
+        step(sdir, "llama_single_prefill", pinp, [], bins("single", names[:1]),
              lambda: run(gen + ["--prompts", first, "--out", os.path.join(out, "single"), "--prefill", "single"]))
-        step(os.path.join(out, "kv_f16.stamp"), pkey, "f16 KV cache run",
+        step(sdir, "llama_kv_f16", pinp, [], bins("kv_f16", names[:1]),
              lambda: run(gen + ["--prompts", first, "--out", os.path.join(out, "kv_f16"), "--kv", "f16"]))
 
-        def deq():
-            for n in names:
-                run([py, os.path.join(HERE, "qwen3_numpy.py"), a.llama_dir, path, os.path.join(out, "batch", n + ".bin"),
-                     os.path.join(out, "deq", n + ".npy"), "--report", os.path.join(out, "deq", n + ".json")])
-                print(f"    {n}: {open(os.path.join(out, 'deq', n + '.json')).read().replace(chr(10), ' ')}")
-        step(os.path.join(out, "deq.stamp"), pkey, "float64 dequantized reference", deq)
+        for n in names:
+            bin_n = os.path.join(out, "batch", n + ".bin")
+            if not os.path.exists(bin_n):
+                continue
+            npy, rj = os.path.join(out, "deq", n + ".npy"), os.path.join(out, "deq", n + ".json")
 
-        tdir = os.path.join(root, "reference", "tokenizer", by_id[mid]["tokenizer"] if mid in by_id else "tiny-qwen3")
-        os.makedirs(tdir, exist_ok=True)
-        corpus = os.path.join(tdir, "corpus.tsv")
-        ckey = sha_file(os.path.join(HERE, "tokenizer_corpus.py"))
-        step(corpus + ".stamp", ckey, "tokenizer corpus", lambda: run([py, os.path.join(HERE, "tokenizer_corpus.py"), "corpus", corpus]))
-        llama_ids = os.path.join(tdir, f"llama_{mid}.tsv")
-        step(llama_ids + ".stamp", ckey + mkey, "llama.cpp tokenizer on the corpus",
-             lambda: run([a.bin, "tokenize", "--model", path, "--in", corpus, "--out", llama_ids]))
+            def deq(bin_n=bin_n, npy=npy, rj=rj, n=n):
+                r = run([py, script("qwen3_numpy.py"), a.llama_dir, path, bin_n, npy, "--report", rj], gate=True)
+                print(f"    {n}: {r.stdout.strip().splitlines()[-1]}")
+            step(sdir, f"float64_reference_{n}", {**minp, "llama_output": sha_file(bin_n)},
+                 [script("qwen3_numpy.py"), script("refbin.py")], [npy, rj], deq)
+
+        tdir = os.path.join(root, "reference", "tokenizer", tok_id)
+        tsdir = os.path.join(tdir, "steps")
+        os.makedirs(tsdir, exist_ok=True)
+        corpus, corpus_nfc = os.path.join(tdir, "corpus.tsv"), os.path.join(tdir, "corpus_nfc.tsv")
+
+        def make_corpus():
+            run([py, script("tokenizer_corpus.py"), "corpus", corpus])
+            with open(corpus_nfc, "w") as fo:
+                for line in open(corpus):
+                    name, ps, add, hx = (line.rstrip("\n").split("\t") + [""])[:4]
+                    fo.write(f"{name}\t{ps}\t{add}\t{unicodedata.normalize('NFC', bytes.fromhex(hx).decode()).encode().hex()}\n")
+        step(tsdir, "corpus", {}, [script("tokenizer_corpus.py"), script("build_reference.py")], [corpus, corpus_nfc], make_corpus)
+        llama_ids, llama_nfc = os.path.join(tdir, f"llama_{mid}.tsv"), os.path.join(tdir, f"llama_nfc_{mid}.tsv")
+        cinp = {**minp, "corpus": sha_file(corpus), "corpus_nfc": sha_file(corpus_nfc)}
+        step(tsdir, f"llama_tokenize_{mid}", cinp, [], [llama_ids, llama_nfc],
+             lambda: (run([a.bin, "tokenize", "--model", path, "--in", corpus, "--out", llama_ids]),
+                      run([a.bin, "tokenize", "--model", path, "--in", corpus_nfc, "--out", llama_nfc])))
         if tok:
             hf = os.path.join(tdir, "hf.tsv")
-            step(hf + ".stamp", ckey + sha_file(tok) + mkey, "Hugging Face tokenizer oracle",
-                 lambda: run([py, os.path.join(HERE, "tokenizer_corpus.py"), "oracle", corpus, tok, hf]))
-            rep = os.path.join(tdir, f"report_{mid}.json")
-            step(rep + ".stamp", ckey + mkey + sha_file(tok), "compare llama.cpp with the oracle",
-                 lambda: print("    " + run([py, os.path.join(HERE, "tokenizer_corpus.py"), "compare", corpus, hf, llama_ids,
-                                             os.path.join(tdir, "fixture.jsonl"), rep]).stdout.strip()))
+            step(tsdir, "hf_oracle", {"corpus": cinp["corpus"], "tokenizer": sha_file(tok)}, [script("tokenizer_corpus.py")], [hf],
+                 lambda: run([py, script("tokenizer_corpus.py"), "oracle", corpus, tok, hf]))
+            rep, fixture = os.path.join(tdir, f"report_{mid}.json"), os.path.join(tdir, "fixture.jsonl")
 
+            def compare():
+                r = run([py, script("tokenizer_corpus.py"), "compare", corpus, hf, llama_ids, llama_nfc, fixture, rep], gate=True)
+                print("    " + r.stdout.strip().splitlines()[-1])
+            if os.path.exists(hf):
+                step(tsdir, f"tokenizer_compare_{mid}", {**cinp, "hf": sha_file(hf), "llama": sha_file(llama_ids), "llama_nfc": sha_file(llama_nfc)},
+                     [script("tokenizer_corpus.py")], [rep, fixture], compare)
+
+        # Summary (always rebuilt: it only reads the outputs above).
         from refbin import read_bplr
         decode = None
         if tok:
@@ -149,34 +225,52 @@ def main():
             t = Tokenizer.from_file(tok)
             decode = lambda ids: t.decode([int(i) for i in ids], skip_special_tokens=False)  # noqa: E731
         info = dict(line.split("\t", 1) for line in run([a.bin, "info", "--model", path]).stdout.strip().split("\n"))
-        summary = {"model": mid, "file": os.path.basename(path), "llama_cpp_commit": cfg["llama_cpp"]["commit"],
-                   "bpl_reference_sha256": sha_file(a.bin), "machine": {"platform": platform.platform(), "machine": platform.machine(),
-                   "cpus": os.cpu_count(), "threads": a.threads, "ggml_system_info": info.get("system", "").strip()},
-                   "python": {"version": platform.python_version(), **{k: __import__(k).__version__ for k in ("numpy",)}},
-                   "llama_info": {k: v for k, v in info.items() if k != "system"}, "prompts": {}}
+        summary = {"model": mid, "file": os.path.basename(path), "model_sha256": model_sha, "llama_cpp_commit": cfg["llama_cpp"]["commit"],
+                   "bpl_reference_sha256": tool["bpl_reference"], "q8_0_activation_policy": info.get("q8_0_activation_policy"),
+                   "machine": {"platform": platform.platform(), "machine": platform.machine(), "cpus": os.cpu_count(), "threads": a.threads,
+                               "ggml_system_info": info.get("system", "").strip()},
+                   "python": {"version": platform.python_version(), "numpy": __import__("numpy").__version__},
+                   "llama_info": {k: v for k, v in info.items() if k not in ("system", "q8_0_activation_policy")}, "prompts": {}}
         if tok:
             import tokenizers
             summary["python"]["tokenizers"] = tokenizers.__version__
         for n in names:
-            r = read_bplr(os.path.join(out, "batch", n + ".bin"))
+            bin_n = os.path.join(out, "batch", n + ".bin")
+            if not os.path.exists(bin_n):
+                continue
+            r = read_bplr(bin_n)
+            rj = os.path.join(out, "deq", n + ".json")
             e = {"prompt_tokens": r["prompt"].tolist(), "generated_tokens": r["gen"].tolist(),
-                 "fp64_reference": json.load(open(os.path.join(out, "deq", n + ".json")))}
+                 "fp64_reference": json.load(open(rj)) if os.path.exists(rj) else None}
             if decode:
                 e["generated_text"] = decode(r["gen"])
             summary["prompts"][n] = e
-        r0, r1, r2 = (read_bplr(os.path.join(out, d, names[0] + ".bin")) for d in ("batch", "single", "kv_f16"))
-        k = min(len(r0["full"]), len(r1["full"]), len(r2["full"]))
-        summary["variants_vs_batch"] = {
-            "single_prefill_max_abs_logit_diff": float(abs(r0["full"][:k] - r1["full"][:k]).max()),
-            "single_prefill_same_tokens": r0["gen"].tolist() == r1["gen"].tolist(),
-            "kv_f16_max_abs_logit_diff": float(abs(r0["full"][:k] - r2["full"][:k]).max()),
-            "kv_f16_same_tokens": r0["gen"].tolist() == r2["gen"].tolist()}
+        trep = os.path.join(tdir, f"report_{mid}.json")
+        if os.path.exists(trep):
+            summary["tokenizer"] = {k: v for k, v in json.load(open(trep)).items() if k != "examples"}
+        try:
+            r0, r1, r2 = (read_bplr(os.path.join(out, d, names[0] + ".bin")) for d in ("batch", "single", "kv_f16"))
+            k = min(len(r0["full"]), len(r1["full"]), len(r2["full"]))
+            summary["variants_vs_batch"] = {
+                "single_prefill_max_abs_logit_diff": float(abs(r0["full"][:k] - r1["full"][:k]).max()),
+                "single_prefill_same_tokens": r0["gen"].tolist() == r1["gen"].tolist(),
+                "kv_f16_max_abs_logit_diff": float(abs(r0["full"][:k] - r2["full"][:k]).max()),
+                "kv_f16_same_tokens": r0["gen"].tolist() == r2["gen"].tolist()}
+        except FileNotFoundError:
+            pass
+        summary["failures"] = list(FAILURES)
         json.dump(summary, open(os.path.join(out, "summary.json"), "w"), indent=1, ensure_ascii=False)
-        print(f"  summary: {os.path.join(out, 'summary.json')}")
+        print(f"  summary: {os.path.join(out, 'summary.json')} (CPU quantiser policy {summary['q8_0_activation_policy']})")
         for n, e in summary["prompts"].items():
             print(f"    {n}: {len(e['prompt_tokens'])} prompt tokens -> {len(e['generated_tokens'])} generated"
                   + (f": {e['generated_text'][:70]!r}" if 'generated_text' in e else ""))
-        print(f"    variants: {json.dumps(summary['variants_vs_batch'])}")
+        if "variants_vs_batch" in summary:
+            print(f"    variants: {json.dumps(summary['variants_vs_batch'])}")
+    if FAILURES:
+        print("[reference] FAILED gates:")
+        for f in FAILURES:
+            print(f"  - {f}")
+        raise SystemExit(1)
     print("[reference] All reference work is finished.")
 
 

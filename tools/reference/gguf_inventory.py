@@ -2,13 +2,14 @@
 """Inventory of a GGUF file: header, every metadata key (arrays summarised with length, first items and a
 SHA-256 of their contents) and every tensor (type, shape in ggml order, absolute offset, byte size).
 
-Also checks what the engine's loader will rely on: data offsets aligned to general.alignment, every tensor
-inside the file, no two tensors overlapping, byte sizes consistent with type and shape. Exit code 1 if a
-check fails.
+Also checks what the engine's loader will rely on: GGUF version 2 or 3, general.alignment a positive
+multiple of 8, unique tensor names, data offsets aligned and inside the file (checked as offset <= size
+and bytes <= size - offset), no two tensors overlapping, byte sizes consistent with type and shape
+(computed with Python integers, so a malformed shape cannot overflow). Exit code 1 if a check fails.
 
 Usage: gguf_inventory.py LLAMA_CPP_DIR MODEL.gguf OUT.json
 """
-import hashlib, json, os, sys
+import hashlib, json, math, os, sys
 
 llama_dir, path, out = sys.argv[1:4]
 sys.path.insert(0, f"{llama_dir}/gguf-py")
@@ -31,19 +32,29 @@ def summarise(field):
 
 
 meta = {k: summarise(f) for k, f in r.fields.items()}
+problems = []
+version = meta.get("GGUF.version", {}).get("value")
+if version not in (2, 3):
+    problems.append(f"GGUF version {version} is not 2 or 3")
 align = meta.get("general.alignment", {}).get("value", 32)
-tensors, problems = [], []
+if not isinstance(align, int) or align <= 0 or align % 8:
+    problems.append(f"general.alignment {align!r} is not a positive multiple of 8")
+    align = 32
+names = [t.name for t in r.tensors]
+for n in sorted({n for n in names if names.count(n) > 1}):
+    problems.append(f"tensor name {n} appears more than once")
+tensors = []
 for t in r.tensors:
     bs, ts = gguf.GGML_QUANT_SIZES[t.tensor_type]
     ne = [int(x) for x in t.shape]
-    expect = int(np.prod(ne)) // bs * ts
+    expect = math.prod(ne) // bs * ts
     if ne[0] % bs:
         problems.append(f"{t.name}: first dimension {ne[0]} is not a multiple of the {t.tensor_type.name} block size {bs}")
     if t.n_bytes != expect:
         problems.append(f"{t.name}: {t.n_bytes} bytes, expected {expect} for {t.tensor_type.name} {ne}")
     if t.data_offset % align:
         problems.append(f"{t.name}: offset {t.data_offset} not aligned to {align}")
-    if t.data_offset + t.n_bytes > size:
+    if not (t.data_offset <= size and t.n_bytes <= size - t.data_offset):
         problems.append(f"{t.name}: ends at {t.data_offset + t.n_bytes}, past the end of the file ({size})")
     tensors.append({"name": t.name, "type": t.tensor_type.name, "shape": ne, "offset": int(t.data_offset), "bytes": int(t.n_bytes)})
 spans = sorted((t["offset"], t["offset"] + t["bytes"], t["name"]) for t in tensors)

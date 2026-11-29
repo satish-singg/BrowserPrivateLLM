@@ -2,18 +2,34 @@
 """Download the model files listed in config/models.json into models/<id>/, resumably, and verify them.
 
 Standard library only. Each file is fetched from <hf_endpoint>/<repo>/resolve/<revision>/<path> (a pinned
-commit, never a branch), written to <file>.part with HTTP Range resumption, then checked against the
-pinned size and SHA-256 before it is renamed into place. A verified file gets a <file>.verified stamp, so
-later runs skip it without re-hashing. On a mismatch the bytes are kept as <file>.bad and the actual size
-and hash are printed. models/<id>/manifest.json records the source URL, the host that served the bytes,
-size, hash and time for every file.
+commit, never a branch) into <file>.part with HTTP Range resumption, then checked against the pinned size
+and SHA-256 before it is renamed into place. Every file in config/models.json has a pinned SHA-256.
+
+Integrity
+  * <file>.verified records the hash together with the file's size and modification time; a later run
+    skips a file only if those still match, otherwise it is hashed again. scripts/02_build_reference.sh
+    hashes every model file again before using it.
+  * On a mismatch the bytes are kept as <file>.bad and the actual size and hash are printed.
+  * models/<id>/manifest.json is rebuilt on every run from the verified files: source URL, the host that
+    served the bytes, number of redirects, size, hash, time.
+Network
+  * Redirects must stay on HTTPS (plain HTTP only when the endpoint itself is plain HTTP, for local tests).
+    HF_TOKEN, if set, is sent only to the endpoint's own origin: it is removed from any redirect that
+    leaves that origin.
+  * A 206 response must carry a Content-Range that starts where the partial file ends and names the
+    pinned size; anything else restarts the file. Truncated responses, ignored Range requests and bad
+    Content-Range headers share a budget of 32 per file and run; network errors get 8 retries with
+    backoff. Re-running the script resumes from the partial file.
 
 Usage: fetch_models.py ROOT [--only ID[,ID...]] [--include-disabled]
-Environment: HF_ENDPOINT overrides the endpoint in the config; HF_TOKEN, if set, is sent as a bearer token.
+Environment: HF_ENDPOINT overrides the endpoint in the config; HF_TOKEN is sent as a bearer token.
 """
-import argparse, hashlib, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, hashlib, json, os, re, time, urllib.error, urllib.parse, urllib.request
 
 CHUNK = 1 << 20
+INCOMPLETE_BUDGET = 32
+NET_RETRIES = 8
+BACKOFF = float(os.environ.get("BPL_FETCH_BACKOFF", "1"))   # 0 in the offline test
 
 
 def human(n):
@@ -33,39 +49,83 @@ def sha256_file(path):
             h.update(b)
 
 
-def download(url, part, expected_size, token):
-    """Append to `part` until it holds the whole file. Returns the host that served the final bytes."""
-    attempt, served_by = 0, None
+def origin(url):
+    u = urllib.parse.urlsplit(url)
+    return (u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80))
+
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to HTTPS (or plain HTTP when the endpoint is plain HTTP), drop the token
+    whenever the redirect leaves the endpoint's origin, and count the hops."""
+
+    def __init__(self, endpoint_origin):
+        super().__init__()
+        self.endpoint_origin = endpoint_origin
+        self.hops = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        scheme = urllib.parse.urlsplit(new.full_url).scheme
+        if scheme != "https" and not (scheme == "http" and self.endpoint_origin[0] == "http"):
+            raise urllib.error.HTTPError(newurl, code, f"refusing redirect to non-HTTPS URL {newurl}", headers, fp)
+        if origin(new.full_url) != self.endpoint_origin:
+            for hdrs in (new.headers, new.unredirected_hdrs):
+                for k in list(hdrs):
+                    if k.lower() in ("authorization", "cookie"):
+                        del hdrs[k]
+        self.hops += 1
+        return new
+
+
+def parse_content_range(v):
+    m = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", (v or "").strip())
+    return (int(m.group(1)), int(m.group(2)), None if m.group(3) == "*" else int(m.group(3))) if m else None
+
+
+def download(url, part, expected_size, token, endpoint_origin):
+    """Fill `part` up to expected_size bytes. Returns (host that served the last bytes, redirects)."""
+    incomplete = net_err = 0
+    served_by, hops = None, 0
     while True:
         have = os.path.getsize(part) if os.path.exists(part) else 0
-        if expected_size is not None and have == expected_size:
-            return served_by
-        if expected_size is not None and have > expected_size:
+        if have == expected_size:
+            return served_by, hops
+        if have > expected_size:
             print(f"    partial file is larger than expected ({have} > {expected_size}); starting again")
             os.remove(part)
-            have = 0
+            continue
+        if incomplete >= INCOMPLETE_BUDGET:
+            raise SystemExit(f"    giving up: {incomplete} incomplete or inconsistent responses; re-run later to resume from {human(have)}")
+        redirect = SafeRedirect(endpoint_origin)
+        opener = urllib.request.build_opener(redirect)
         req = urllib.request.Request(url, headers={"User-Agent": "BrowserPrivateLLM-fetch/1"})
         if have:
             req.add_header("Range", f"bytes={have}-")
         if token:
             req.add_header("Authorization", f"Bearer {token}")
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                served_by = urllib.parse.urlsplit(r.geturl()).hostname
-                if have and r.status != 206:
-                    print("    server ignored the Range request; starting again from byte 0")
-                    have = 0
-                    mode = "wb"
-                else:
-                    mode = "ab" if have else "wb"
-                total = expected_size
-                if total is None:
-                    cl = r.headers.get("Content-Length")
-                    total = have + int(cl) if cl else None
+            with opener.open(req, timeout=60) as r:
+                served_by, hops = urllib.parse.urlsplit(r.geturl()).hostname, redirect.hops
+                mode = "wb"
+                if have:
+                    cr = parse_content_range(r.headers.get("Content-Range"))
+                    if r.status != 206:
+                        print("    server ignored the Range request; starting again from byte 0")
+                        incomplete += 1
+                        have = 0
+                    elif cr is None or cr[0] != have or (cr[2] is not None and cr[2] != expected_size):
+                        print(f"    bad Content-Range {r.headers.get('Content-Range')!r} for a resume at {have}; starting again")
+                        incomplete += 1
+                        os.remove(part)
+                        continue
+                    else:
+                        mode = "ab"
                 t0, got, last = time.time(), 0, 0.0
                 with open(part, mode) as f:
-                    while True:
-                        b = r.read(CHUNK)
+                    while have + got < expected_size:
+                        b = r.read(min(CHUNK, expected_size - have - got))
                         if not b:
                             break
                         f.write(b)
@@ -73,32 +133,51 @@ def download(url, part, expected_size, token):
                         now = time.time()
                         if now - last > 5:
                             last = now
-                            done = have + got
-                            rate = got / max(now - t0, 1e-6)
-                            pct = f"{100 * done / total:5.1f}%" if total else "     "
-                            print(f"    {pct} {human(done)} at {human(rate)}/s", flush=True)
-            if expected_size is None:
-                return served_by
+                            print(f"    {100 * (have + got) / expected_size:5.1f}% {human(have + got)} at {human(got / max(now - t0, 1e-6))}/s", flush=True)
+            net_err = 0
             now_have = os.path.getsize(part)
             if now_have < expected_size:
-                attempt = attempt + 1 if got == 0 else 0
-                if attempt > 8:
-                    raise SystemExit("    the server keeps closing the connection without sending data")
-                print(f"    connection ended at {human(now_have)} of {human(expected_size)}; resuming")
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
-            if isinstance(e, urllib.error.HTTPError) and e.code == 416 and have:
-                return served_by  # nothing left to send: the size check decides
-            if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404):
+                incomplete += 1
+                print(f"    connection ended at {human(now_have)} of {human(expected_size)}; resuming ({incomplete}/{INCOMPLETE_BUDGET})")
+                time.sleep(BACKOFF * min(30, 0.5 * incomplete))
+        except urllib.error.HTTPError as e:
+            if "non-HTTPS" in str(e.reason):
+                raise SystemExit(f"    {e.reason}")
+            if e.code == 416 and have:
+                incomplete += 1
+                print("    server answered 416 to a resume; starting again from byte 0")
+                os.remove(part)
+                continue
+            if e.code in (401, 403, 404):
                 raise SystemExit(f"    HTTP {e.code} for {url}: check the repo, revision and path in config/models.json")
+            net_err += 1
+            if net_err > NET_RETRIES:
+                raise SystemExit(f"    giving up after {NET_RETRIES} retries: HTTP {e.code}")
+            print(f"    HTTP {e.code}; retrying in {min(60, 2 ** net_err)} s ({net_err}/{NET_RETRIES})")
+            time.sleep(BACKOFF * min(60, 2 ** net_err))
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
             if "Tunnel connection failed" in str(e) or "Name or service not known" in str(e):
                 raise SystemExit(f"    cannot reach {urllib.parse.urlsplit(url).hostname} from this machine ({e}). "
                                  "Run this script on a machine that can reach Hugging Face, then copy models/ here.")
-            attempt += 1
-            if attempt > 8:
-                raise SystemExit(f"    giving up after {attempt - 1} retries: {e}")
-            wait = min(60, 2 ** attempt)
-            print(f"    network error ({e}); resuming in {wait} s (retry {attempt}/8)")
-            time.sleep(wait)
+            net_err += 1
+            if net_err > NET_RETRIES:
+                raise SystemExit(f"    giving up after {NET_RETRIES} retries: {e}")
+            print(f"    network error ({e}); resuming in {min(60, 2 ** net_err)} s ({net_err}/{NET_RETRIES})")
+            time.sleep(BACKOFF * min(60, 2 ** net_err))
+
+
+def read_stamp(stamp):
+    try:
+        v = json.load(open(stamp))
+        return v if isinstance(v, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_stamp(stamp, path, digest, extra):
+    st = os.stat(path)
+    with open(stamp, "w") as s:
+        json.dump({"sha256": digest, "size": st.st_size, "mtime_ns": st.st_mtime_ns, **extra}, s)
 
 
 def main():
@@ -109,6 +188,7 @@ def main():
     a = ap.parse_args()
     cfg = json.load(open(os.path.join(a.root, "config", "models.json")))
     endpoint = os.environ.get("HF_ENDPOINT", cfg["hf_endpoint"]).rstrip("/")
+    ep_origin = origin(endpoint)
     token = os.environ.get("HF_TOKEN") or None
     only = {s for s in a.only.split(",") if s}
     known = {m["id"] for m in cfg["models"]}
@@ -120,25 +200,41 @@ def main():
     for m in chosen:
         mdir = os.path.join(a.root, "models", m["id"])
         os.makedirs(mdir, exist_ok=True)
-        man_path = os.path.join(mdir, "manifest.json")
-        manifest = json.load(open(man_path)) if os.path.exists(man_path) else {"id": m["id"], "files": {}}
-        manifest.update({"licence": m["licence"], "provenance": m["provenance"]})
+        manifest = {"id": m["id"], "licence": m["licence"], "provenance": m["provenance"], "files": {}}
         for f in m["files"]:
+            want = f.get("sha256")
+            if not want:
+                raise SystemExit(f"{m['id']}/{f['path']}: no sha256 pin in config/models.json")
             dest = os.path.join(mdir, f["path"])
             stamp = dest + ".verified"
-            want = f.get("sha256")
-            if os.path.exists(dest) and os.path.exists(stamp) and os.path.getsize(dest) == f["size"] and \
-                    (want is None or open(stamp).read().strip() == want):
-                print(f"[fetch] {m['id']}/{f['path']}: already downloaded and verified")
-                continue
             url = f"{endpoint}/{f['repo']}/resolve/{f['revision']}/{urllib.parse.quote(f['path'])}"
+            info = read_stamp(stamp) if os.path.exists(dest) else None
+            if info and info.get("sha256") == want:
+                st = os.stat(dest)
+                if st.st_size == info.get("size") == f["size"] and st.st_mtime_ns == info.get("mtime_ns"):
+                    print(f"[fetch] {m['id']}/{f['path']}: already downloaded and verified")
+                else:
+                    print(f"[fetch] {m['id']}/{f['path']}: changed since it was verified; hashing again", flush=True)
+                    got = sha256_file(dest) if st.st_size == f["size"] else None
+                    if got != want:
+                        os.replace(dest, dest + ".bad")
+                        os.remove(stamp)
+                        print(f"    MISMATCH: the file no longer has the pinned hash (now {got}); moved to {dest}.bad, downloading again")
+                        info = None
+                    else:
+                        write_stamp(stamp, dest, got, {k: info.get(k) for k in ("served_by", "redirects", "fetched")})
+                        info = read_stamp(stamp)
+                if info:
+                    manifest["files"][f["path"]] = {"url": url, "served_by": info.get("served_by"), "redirects": info.get("redirects"),
+                                                    "size": f["size"], "sha256": want, "fetched": info.get("fetched")}
+                    continue
             print(f"[fetch] {m['id']}/{f['path']}: {human(f['size'])} from {url}")
             part = dest + ".part"
-            served_by = download(url, part, f["size"], token)
+            served_by, hops = download(url, part, f["size"], token, ep_origin)
             size = os.path.getsize(part)
             print("    hashing ...", flush=True)
             got = sha256_file(part)
-            if size != f["size"] or (want is not None and got != want):
+            if size != f["size"] or got != want:
                 bad = dest + ".bad"
                 os.replace(part, bad)
                 print(f"    MISMATCH: expected size {f['size']} sha256 {want}\n"
@@ -147,15 +243,12 @@ def main():
                 failed += 1
                 continue
             os.replace(part, dest)
-            with open(stamp, "w") as s:
-                s.write(got + "\n")
-            if want is None:
-                print(f"    sha256 {got} (no pin in config/models.json; size matched)")
-            manifest["files"][f["path"]] = {"url": url, "served_by": served_by, "size": size, "sha256": got,
-                                            "pinned_sha256": want, "fetched": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            write_stamp(stamp, dest, got, {"served_by": served_by, "redirects": hops, "fetched": when})
+            manifest["files"][f["path"]] = {"url": url, "served_by": served_by, "redirects": hops, "size": size, "sha256": got, "fetched": when}
             fetched += 1
-            print(f"    verified sha256 {got}")
-        with open(man_path, "w") as out:
+            print(f"    verified sha256 {got} (served by {served_by}, {hops} redirect(s))")
+        with open(os.path.join(mdir, "manifest.json"), "w") as out:
             json.dump(manifest, out, indent=1)
     if failed:
         raise SystemExit(f"[fetch] {failed} file(s) failed verification")

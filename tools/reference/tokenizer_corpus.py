@@ -3,9 +3,13 @@
 
   tokenizer_corpus.py corpus OUT.tsv                      write the corpus as bpl_reference input
   tokenizer_corpus.py oracle CORPUS.tsv TOKENIZER.json OUT.tsv   ids from the Hugging Face tokenizers library
-  tokenizer_corpus.py compare CORPUS.tsv EXPECTED.tsv OTHER.tsv OUT.jsonl REPORT.json
+  tokenizer_corpus.py compare CORPUS.tsv EXPECTED.tsv OTHER.tsv OTHER_NFC.tsv OUT.jsonl REPORT.json
                                                           join corpus and expected ids into the engine's
-                                                          fixture, and report where OTHER disagrees
+                                                          fixture, and report where OTHER disagrees.
+                                                          A disagreement is explained (normalisation) when
+                                                          OTHER on the NFC-normalised text (OTHER_NFC)
+                                                          gives the expected ids; exit code 1 if any
+                                                          disagreement is unexplained
 
 Corpus lines: name <TAB> parse_special <TAB> add_special <TAB> hex(UTF-8). parse_special=1 means special
 token text such as <|im_start|> becomes the special token; 0 means it is tokenized as ordinary text.
@@ -153,20 +157,33 @@ def main():
                 f.write(f"{name}\t{','.join(map(str, ids))}\n")
         print(f"oracle: ids written to {sys.argv[4]}")
     elif mode == "compare":
-        corpus, exp, other = read_corpus(sys.argv[2]), read_ids(sys.argv[3]), read_ids(sys.argv[4])
-        bad = []
-        with open(sys.argv[5], "w") as f:
+        corpus, exp, other, other_nfc = read_corpus(sys.argv[2]), read_ids(sys.argv[3]), read_ids(sys.argv[4]), read_ids(sys.argv[5])
+        explained, unexplained = [], []
+        with open(sys.argv[6], "w") as f:
             for name, ps, text in corpus:
                 f.write(json.dumps({"name": name, "parse_special": bool(ps), "text": text, "ids": exp[name]}, ensure_ascii=True) + "\n")
                 if other.get(name) != exp[name]:
-                    bad.append({"name": name, "text": text[:200], "expected": exp[name][:64], "other": (other.get(name) or [])[:64]})
-        cats = {}
-        for b in bad:
-            c = b["name"].rsplit("_", 1)[0]
-            cats[c] = cats.get(c, 0) + 1
-        rep = {"strings": len(corpus), "disagreements": len(bad), "by_category": cats, "examples": bad[:50]}
-        json.dump(rep, open(sys.argv[6], "w"), indent=1, ensure_ascii=False)
-        print(f"compare: {len(corpus)} strings, {len(bad)} disagreement(s){' ' + json.dumps(cats) if cats else ''}")
+                    e = {"name": name, "text": text[:200], "expected": exp[name][:64], "other": (other.get(name) or [])[:64]}
+                    (explained if other_nfc.get(name) == exp[name] else unexplained).append(e)
+
+        def by_cat(lst):
+            cats = {}
+            for b in lst:
+                c = b["name"].rsplit("_", 1)[0]
+                cats[c] = cats.get(c, 0) + 1
+            return cats
+        rep = {"strings": len(corpus), "disagreements": len(explained) + len(unexplained),
+               "explained_by_nfc_normalisation": len(explained), "explained_by_category": by_cat(explained),
+               "unexplained": len(unexplained), "unexplained_by_category": by_cat(unexplained),
+               "policy": "Hugging Face ids are expected; a llama.cpp disagreement is explained when llama.cpp gives the expected ids "
+                         "for the NFC-normalised text (the Hugging Face tokenizer normalises to NFC, llama.cpp does not); "
+                         "an unexplained disagreement fails the reference build",
+               "examples_unexplained": unexplained[:50], "examples_explained": explained[:20]}
+        json.dump(rep, open(sys.argv[7], "w"), indent=1, ensure_ascii=False)
+        print(f"compare: {len(corpus)} strings, {len(explained)} disagreement(s) explained by NFC normalisation "
+              f"{json.dumps(by_cat(explained))}, {len(unexplained)} unexplained {json.dumps(by_cat(unexplained))}")
+        if unexplained:
+            raise SystemExit(1)
     else:
         raise SystemExit(__doc__)
 
