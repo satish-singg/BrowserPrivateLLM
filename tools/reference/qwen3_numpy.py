@@ -14,7 +14,10 @@ differences between float64 and llama.cpp's float32 change individual quantised 
 changes grow through the network, so a whole-model distance cannot separate a small implementation
 error from that growth. The strict cross-check is layer-local (qwen3_layers.py).
 
-Usage: qwen3_numpy.py LLAMA_CPP_DIR MODEL.gguf REF.bin OUT.npy [--report REPORT.json] [--policy x86|arm|ggml_ref]
+With --kv-f16 both passes round K (after RoPE) and V to fp16 as an fp16 KV cache stores them: the
+reference for llama.cpp's and the engine's fp16 KV cache runs.
+
+Usage: qwen3_numpy.py LLAMA_CPP_DIR MODEL.gguf REF.bin OUT.npy [--report REPORT.json] [--policy x86|arm|ggml_ref] [--kv-f16]
 """
 import argparse, json, os, sys
 
@@ -25,6 +28,7 @@ ap.add_argument("ref")
 ap.add_argument("out")
 ap.add_argument("--report")
 ap.add_argument("--policy", default="ggml_ref", choices=["ggml_ref", "x86", "arm"])
+ap.add_argument("--kv-f16", action="store_true")
 a = ap.parse_args()
 sys.path.insert(0, f"{a.llama_dir}/gguf-py")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -34,6 +38,7 @@ from qwen3_model import Qwen3  # noqa: E402
 from refbin import read_bplr  # noqa: E402
 
 m = Qwen3(gguf, a.model)
+m.kv_f16 = a.kv_f16
 ref = read_bplr(a.ref)
 seq = np.concatenate([ref["prompt"], ref["gen"][:-1]]).astype(np.int64)
 n = len(seq)

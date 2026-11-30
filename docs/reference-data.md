@@ -40,6 +40,8 @@ reference/<model id>/
   deq/<prompt>_q8emu.npy  the same with llama.cpp's activation quantisation emulated before every matmul
   deq/<prompt>.json     both passes against llama.cpp (reported): relative L2, KL, cosine, max difference
                         over std, greedy agreement, top-5 overlap, worst row and its token
+  deq/<first>_kv_f16.*  the same for the f16 KV cache run, with K (after RoPE) and V rounded to fp16 in both
+                        float64 passes, as an f16 cache stores them
   layers/<prompt>.layers.bin  llama.cpp's output of every attention and FFN sub-layer, the inputs of their
                         last matmuls, the residual stream after each, and the final norm, for the prompt
                         positions ("BPLL" format version 3, see bpl_reference.cpp)

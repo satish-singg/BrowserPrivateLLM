@@ -40,12 +40,15 @@ function progress(phase, done, total) {
 }
 
 function renderStored() {
-  const row = $('storedRow');
-  row.textContent = '';
+  const list = $('storedRow');
+  list.textContent = '';
   for (const m of storedModels) {
+    const row = document.createElement('div');
+    row.className = 'row model';
+    list.append(row);
     const span = document.createElement('span');
     span.textContent = m.verified ? `${m.name}: stored in this browser (${MiB(m.total)} MiB, verified)` :
-      m.size ? `${m.name}: ${MiB(m.size)} of ${MiB(m.total)} MiB downloaded` : `${m.name} (${MiB(m.total)} MiB download from Hugging Face)`;
+      m.size ? `${m.name}: ${MiB(m.size)} of ${MiB(m.total)} MiB downloaded` : `${m.name}: ${MiB(m.total)} MiB download from Hugging Face${m.note ? `, ${m.note}` : ''}`;
     row.append(span);
     const b = document.createElement('button');
     if (m.verified) { b.textContent = 'Load'; b.className = 'primary'; b.onclick = () => { setError(); request('load', { from: 'opfs', id: m.id, nCtx: +$('nCtx').value }); }; }

@@ -51,7 +51,7 @@ build() {
 }
 COMMON="-std=c11 -Wall -Wextra -Werror -ffp-contract=off -D_POSIX_C_SOURCE=200809L"
 build test_gguf "-O1 -g $COMMON -fsanitize=undefined -fsanitize-trap=undefined" "$BPL_ROOT/tests/native/test_gguf.c" "$E/gguf/gguf.c"
-build test_qwen3 "-O3 -march=native $COMMON" "$BPL_ROOT/tests/native/test_qwen3.c" "$E/runtime/qwen3.c" "$E/gguf/gguf.c" "$E/kernels/q8_0.c"
+build test_qwen3 "-O3 -march=native $COMMON" "$BPL_ROOT/tests/native/test_qwen3.c" "$E/runtime/qwen3.c" "$E/gguf/gguf.c" "$E/kernels/q8_0.c" "$E/kernels/kquant.c"
 
 FAILED=0
 # step ID TITLE INPUT_FILES... -- COMMAND...: run COMMAND (its last output line is the result) unless the
@@ -103,7 +103,7 @@ for entry in "${MODELS[@]}"; do
   if [[ "$mid" == tiny-* ]]; then
     step "$mid/fuzz" "GGUF reader fuzz" "$gguf" -- "$OUT/test_gguf" fuzz "$gguf"
   fi
-  if [[ "$mid" == tiny-qwen3 ]]; then
+  if [[ "$mid" == tiny-* ]]; then
     step "$mid/robust" "runtime robustness" "$gguf" -- "$OUT/test_qwen3" robust "$gguf"
   fi
   if ! reason="$("$OUT/test_qwen3" check "$gguf")"; then
@@ -114,9 +114,11 @@ for entry in "${MODELS[@]}"; do
     step "$mid/layers_$p" "layer-local $p" "$gguf" "$ref/layers/$p.layers.bin" "$ref/batch/$p.bin" -- \
       "$OUT/test_qwen3" layers "$gguf" "$ref/layers/$p.layers.bin" "$ref/batch/$p.bin" "$policy"
   done
+  # the float64 reference for a variant: the fp16 KV cache run has its own (K and V rounded to fp16)
+  deq_for() { if [[ "$1" == kv_f16 && -f "$ref/deq/${2}_kv_f16.json" ]]; then echo "$ref/deq/${2}_kv_f16.json"; else echo "$ref/deq/$2.json"; fi; }
   run_gen() {   # VARIANT_DIR PROMPT KV PREFILL LABEL [EXTRA_CHECK_ARGS...]
     local v="$1" p="$2" kv="$3" pre="$4" label="$5"; shift 5
-    local j="$OUT/results/$mid/gen_${v}_$p.json" deq="$ref/deq/$p.json"
+    local j="$OUT/results/$mid/gen_${v}_$p.json" deq; deq="$(deq_for "$v" "$p")"
     step "$mid/gen_${v}_$p" "$label" "$gguf" "$ref/$v/$p.bin" "$deq" "$@" -- \
       bash -c "'$OUT/test_qwen3' generate '$gguf' '$ref/$v/$p.bin' '$policy' $kv $pre '$j' && '$PY' '$BPL_ROOT/tools/reference/check_qwen3_generate.py' '$j' '$deq' ${*:+--same-as '$*' 'batched prefill'}"
   }
@@ -127,7 +129,8 @@ for entry in "${MODELS[@]}"; do
   # the whole engine as WebAssembly: the scalar build bit-identical to native, the SIMD build within the gates
   run_wasm() {   # BUILD VARIANT_DIR PROMPT KV PREFILL LABEL
     local b="$1" v="$2" p="$3" kv="$4" pre="$5" label="$6"
-    local j="$OUT/results/$mid/wasm_${b}_${v}_$p.json" deq="$ref/deq/$p.json" nat="$OUT/results/$mid/gen_${v}_$p.json"
+    local j="$OUT/results/$mid/wasm_${b}_${v}_$p.json" deq nat="$OUT/results/$mid/gen_${v}_$p.json"
+    deq="$(deq_for "$v" "$p")"
     local same=""; [[ "$b" == scalar ]] && same="--same-as '$nat' 'the native engine'"
     step "$mid/wasm_${b}_${v}_$p" "$label" "$gguf" "$ref/$v/$p.bin" "$deq" "$nat" "$BPL_BUILD/engine_$b.wasm" "$BPL_ROOT/app/engine.mjs" \
       "$BPL_ROOT/tests/node/test_engine_wasm.mjs" -- \

@@ -26,10 +26,13 @@ class Qwen3:
         meta = lambda k, d=None: r.fields[f"qwen3.{k}"].contents() if f"qwen3.{k}" in r.fields else d  # noqa: E731
         self.D, self.L = meta("embedding_length"), meta("block_count")
         self.NH, self.NKV = meta("attention.head_count"), meta("attention.head_count_kv")
-        self.HD = meta("attention.key_length", self.D // self.NH)
+        self.HD = meta("attention.key_length")   # Qwen3's head size is not width / heads, so it must be stated
+        if self.HD is None:
+            raise SystemExit(f"{path}: missing qwen3.attention.key_length (the head size)")
         self.EPS, self.BASE = meta("attention.layer_norm_rms_epsilon"), meta("rope.freq_base", 10000.0)
         self.T = {t.name: t for t in r.tensors}
         self.tied = "output.weight" not in self.T
+        self.kv_f16 = False      # True: K (after RoPE) and V are rounded to fp16, as an fp16 KV cache stores them
         self._cache = {}
 
     def w(self, name, dtype=np.float64):
@@ -92,6 +95,8 @@ class Qwen3:
         if p + "attn_q_norm.weight" in self.T:
             q, k = self.norm(q, self.w(p + "attn_q_norm.weight"), emulate), self.norm(k, self.w(p + "attn_k_norm.weight"), emulate)
         q, k = self.rope(q, pos), self.rope(k, pos)
+        if self.kv_f16:
+            k, v = (t.astype(np.float32).astype(np.float16).astype(np.float64) for t in (k, v))
         g, mask = self.NH // self.NKV, np.triu(np.full((n, n), -np.inf), 1)
         att = np.empty((n, self.NH, self.HD))
         for hh in range(self.NH):

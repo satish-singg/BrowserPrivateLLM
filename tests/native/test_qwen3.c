@@ -1,7 +1,7 @@
 // test_qwen3.c - the Qwen3 runtime against llama.cpp's reference data (reference/<model id>/).
 //   test_qwen3 check    MODEL.gguf      exit 0 if the runtime supports the model, else 3 and the reason
 //   test_qwen3 robust   TINY.gguf       hostile metadata, a context above the trained one, a non-finite
-//                                       weight, stale and invalid handles: all refused safely
+//                                       weight or block scale, stale and invalid handles: all refused safely
 //   test_qwen3 layers   MODEL.gguf LAYERS.bin BATCH.bin POLICY
 //       every sub-layer of the engine on llama.cpp's own input to it (layer-local), as
 //       tools/reference/qwen3_layers.py does for the float64 reference; exit 1 outside the bounds
@@ -344,6 +344,25 @@ static int run_robust(const char *path) {
         if (!strcmp(name, "output_norm.weight")) bad_rc = rc; else if (bad_rc && !after_rc) after_rc = rc;
     }
     EXPECT(bad_rc == BPL_E_NONFINITE_INPUT && after_rc == BPL_E_STATE && !bpl_qwen3_ready(m), "an Inf in an F32 weight fails the model; later ingests are refused and it never becomes ready");
+    bpl_qwen3_destroy(m);
+
+    // an Inf block scale in a weight matrix (whatever its type) is refused in the same way
+    bpl_qwen3_create(mem, bytes, &g, &o, &m, &why);
+    stage = bpl_qwen3_stage(m, &sb);
+    const bpl_gguf_tensor *qt = &g.t[bpl_gguf_find_tensor(&g, "blk.0.attn_q.weight")];
+    const size_t scale_at = qt->type == 14 ? 208 : 0;          // Q6_K keeps d at the end of its block
+    int scale_rc = 0;
+    for (uint32_t i = 0; i < bpl_qwen3_n_weights(m) && !scale_rc; i++) {
+        uint64_t off, nbytes; const char *name;
+        bpl_qwen3_weight(m, i, &off, &nbytes, &name);
+        memcpy(stage, b + off, nbytes);
+        if (!strcmp(name, "blk.0.attn_q.weight")) { stage[scale_at] = 0x00; stage[scale_at + 1] = 0x7C; }   // fp16 +Inf
+        int rc = bpl_qwen3_ingest(m, i, (uint32_t) nbytes);
+        if (!strcmp(name, "blk.0.attn_q.weight")) scale_rc = rc ? rc : -1;
+    }
+    char what[160];
+    snprintf(what, sizeof what, "an Inf block scale in a weight matrix (type %u) is refused and the model never becomes ready", qt->type);
+    EXPECT(scale_rc == BPL_E_NONFINITE_SCALE && !bpl_qwen3_ready(m), what);
     int32_t tok = 1; float lg[400];
     EXPECT(bpl_qwen3_eval(m, &tok, 1, 0, lg, 0) == BPL_E_STATE, "a failed model refuses eval");
     bpl_qwen3_destroy(m);

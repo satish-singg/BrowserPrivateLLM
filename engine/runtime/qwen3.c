@@ -3,6 +3,7 @@
 #include "bpl_math.h"
 #include "../kernels/fp16.h"
 #include "../kernels/q8_0.h"
+#include "../kernels/kquant.h"
 #include "../kernels/status.h"
 
 typedef uint8_t u8;
@@ -17,12 +18,18 @@ typedef int64_t i64;
 enum { L_ATTN_NORM, L_Q, L_K, L_V, L_Q_NORM, L_K_NORM, L_O, L_FFN_NORM, L_GATE, L_UP, L_DOWN };
 static const char *const LNAME[PER_LAYER] = {"attn_norm", "attn_q", "attn_k", "attn_v", "attn_q_norm", "attn_k_norm",
                                              "attn_output", "ffn_norm", "ffn_gate", "ffn_up", "ffn_down"};
-enum { K_F32 = 0, K_Q8 = 1 };
+// Weight kinds: F32 vectors, and matrices in Q8_0 or a k-quant (whose kind is its tensor layout).
+enum { K_F32 = 0, K_Q8 = 1, K_Q4K = BPL_LAYOUT_Q4_K, K_Q5K = BPL_LAYOUT_Q5_K, K_Q6K = BPL_LAYOUT_Q6_K };
+static int kind_k(u32 kind) { return kind == K_Q4K || kind == K_Q5K || kind == K_Q6K; }
+static u32 kind_block(u32 kind) { return kind == K_Q8 ? 34 : kind == K_Q4K ? 144 : kind == K_Q5K ? 176 : kind == K_Q6K ? 210 : 0; }
+static u32 kind_bytes(u32 kind, u32 rows, u32 K) {
+    return kind == K_Q8 ? bpl_tensor_bytes_needed(rows, K) : kind_k(kind) ? bpl_tensor_bytes_needed_k(rows, K, kind) : 4u * K;
+}
 
 typedef struct {
     u64 off, bytes, done;
-    u32 kind, rows, K;       // Q8_0: rows x K; F32: K values
-    bpl_tensor *t;           // Q8_0 descriptor
+    u32 kind, rows, K;       // matrices: rows x K; F32: K values
+    bpl_tensor *t;           // matrix descriptor
     u8 *dst;
     char name[64];
 } wt;
@@ -33,10 +40,12 @@ struct bpl_qwen3 {
     bpl_qwen3_opts o;
     wt *w;
     u8 *stage;
-    u8 carry[40];
+    u8 carry[216];                        // a quantisation block split across two loading chunks
     u8 *kc, *vc;                          // KV cache: layer, position, kv head * head_dim
     float *x, *xin, *xn, *q, *k, *v, *att, *g, *u, *o_, *xs, *sc, *rc, *rs, *logit;
     int8_t *xq;
+    float *xd;                            // Q8_K activation scales and block sums
+    int16_t *bs;
 };
 
 // ---------------------------------------------------------------- small helpers
@@ -122,13 +131,16 @@ static int check_weight(const bpl_gguf *g, const char *name, u32 K, u32 rows, wt
         if (t->type != BPL_GGML_F32) return why(w, BPL_E_UNSUPPORTED, "tensor ", name, " is not F32");
         if (t->n_dims != 1 || t->ne[0] != K) return why(w, BPL_E_GGUF, "tensor ", name, " has the wrong shape");
     } else {
-        if (t->type != BPL_GGML_Q8_0) return why(w, BPL_E_UNSUPPORTED, "tensor ", name, " is not Q8_0 (this build supports Q8_0 weights)");
+        if (t->type != BPL_GGML_Q8_0 && t->type != K_Q4K && t->type != K_Q5K && t->type != K_Q6K)
+            return why(w, BPL_E_UNSUPPORTED, "tensor ", name, " is not Q8_0, Q4_K, Q5_K or Q6_K (the weight types this build supports)");
         if (t->n_dims != 2 || t->ne[0] != K || t->ne[1] != rows) return why(w, BPL_E_GGUF, "tensor ", name, " has the wrong shape");
-        if (K % 32 || !bpl_tensor_bytes_needed(rows, K)) return why(w, BPL_E_UNSUPPORTED, "tensor ", name, " is too large or its row length is not a multiple of 32");
+        const u32 kind = t->type == BPL_GGML_Q8_0 ? K_Q8 : t->type;
+        if (!kind_bytes(kind, rows, K) || kind_bytes(kind, rows, K) != t->bytes)
+            return why(w, BPL_E_UNSUPPORTED, "tensor ", name, " is too large or its row length is not a multiple of its block size");
     }
     if (out) {
         out->off = t->offset; out->bytes = t->bytes; out->done = 0;
-        out->kind = rows ? K_Q8 : K_F32; out->rows = rows ? rows : 1; out->K = K;
+        out->kind = rows ? (t->type == BPL_GGML_Q8_0 ? K_Q8 : t->type) : K_F32; out->rows = rows ? rows : 1; out->K = K;
         out->name[0] = 0; scat(out->name, 64, name);
     }
     return BPL_OK;
@@ -170,7 +182,7 @@ static int collect(const bpl_gguf *g, const bpl_qwen3_hparams *hp, wt *ws, u32 *
     return BPL_OK;
 }
 
-typedef struct { u64 w, desc, data, kc, vc, act, stage, total; u64 act_x, act_xin, act_xn, act_q, act_k, act_v, act_att, act_g, act_u, act_o, act_xs, act_sc, act_rc, act_rs, act_logit, act_xq; } lay;
+typedef struct { u64 w, desc, data, kc, vc, act, stage, total; u64 act_x, act_xin, act_xn, act_q, act_k, act_v, act_att, act_g, act_u, act_o, act_xs, act_sc, act_rc, act_rs, act_logit, act_xq, act_xd, act_bs; } lay;
 
 #define LAYOUT_LIMIT (1ull << 40)   // every size and offset stays below 1 TiB, far below 2^64
 
@@ -183,7 +195,7 @@ static int make_layout(const bpl_qwen3_hparams *hp, const bpl_qwen3_opts *o, con
     L->desc = p; p = up(p + (u64) n_w * sizeof(bpl_tensor), 64);
     L->data = p;
     u64 db = 0;
-    for (u32 i = 0; i < n_w; i++) db += up(ws[i].kind == K_Q8 ? bpl_tensor_bytes_needed(ws[i].rows, ws[i].K) : 4ull * ws[i].K, 64);
+    for (u32 i = 0; i < n_w; i++) db += up(kind_bytes(ws[i].kind, ws[i].rows, ws[i].K), 64);
     *data_bytes = db;
     p = up(p + db, 64);
     u64 kvdim = (u64) hp->n_head_kv * hp->head_dim, es = o->kv_f16 ? 2 : 4;
@@ -209,6 +221,8 @@ static int make_layout(const bpl_qwen3_hparams *hp, const bpl_qwen3_opts *o, con
     L->act_rs = p; p = up(p + 4 * B * (hp->head_dim / 2), 64);
     L->act_logit = p; p = up(p + 4 * (u64) hp->n_vocab, 64);
     L->act_xq = p; p = up(p + maxk, 64);
+    L->act_xd = p; p = up(p + 4 * (maxk / 256 + 1), 64);
+    L->act_bs = p; p = up(p + 2 * (maxk / 16 + 1), 64);
     L->stage = p; p = up(p + STAGE_BYTES, 64);
     L->total = p;
     return p < LAYOUT_LIMIT && db < LAYOUT_LIMIT && kvb < LAYOUT_LIMIT ? BPL_OK : BPL_E_RANGE;
@@ -261,10 +275,11 @@ int bpl_qwen3_create(void *mem, uint64_t bytes, const bpl_gguf *g, const bpl_qwe
     for (u32 i = 0; i < n_w; i++) {
         wt *x = &m->w[i];
         x->dst = b + p;
-        if (x->kind == K_Q8) {
+        if (x->kind != K_F32) {
             x->t = (bpl_tensor *) (b + L.desc + (u64) i * sizeof(bpl_tensor));
-            u32 nb = bpl_tensor_bytes_needed(x->rows, x->K);
-            int r = bpl_tensor_init_q8_0(x->t, x->dst, nb, x->rows, x->K, BPL_LAYOUT_GGUF);
+            u32 nb = kind_bytes(x->kind, x->rows, x->K);
+            int r = x->kind == K_Q8 ? bpl_tensor_init_q8_0(x->t, x->dst, nb, x->rows, x->K, BPL_LAYOUT_GGUF)
+                                    : bpl_tensor_init_k(x->t, x->dst, nb, x->rows, x->K, x->kind);
             if (r) return why(w, r, "cannot create tensor ", x->name, " (is the model memory inside the arena?)");
             p += up(nb, 64);
         } else {
@@ -278,6 +293,7 @@ int bpl_qwen3_create(void *mem, uint64_t bytes, const bpl_gguf *g, const bpl_qwe
     m->o_ = (float *) (b + L.act_o); m->xs = (float *) (b + L.act_xs); m->sc = (float *) (b + L.act_sc);
     m->rc = (float *) (b + L.act_rc); m->rs = (float *) (b + L.act_rs); m->logit = (float *) (b + L.act_logit);
     m->xq = (int8_t *) (b + L.act_xq);
+    m->xd = (float *) (b + L.act_xd); m->bs = (int16_t *) (b + L.act_bs);
     m->stage = b + L.stage; m->stage_bytes = STAGE_BYTES;
     *out = m;
     return BPL_OK;
@@ -290,7 +306,7 @@ const bpl_qwen3_hparams *bpl_qwen3_hp(const bpl_qwen3 *m) { return model_ok(m) ?
 void bpl_qwen3_destroy(bpl_qwen3 *m) {
     if (!model_ok(m)) return;
     for (u32 i = 0; i < m->n_w; i++)
-        if (m->w[i].kind == K_Q8) bpl_tensor_invalidate(m->w[i].t);
+        if (m->w[i].kind != K_F32) bpl_tensor_invalidate(m->w[i].t);
     m->magic = 0;
 }
 uint32_t bpl_qwen3_n_weights(const bpl_qwen3 *m) { return model_ok(m) ? m->n_w : 0; }
@@ -318,7 +334,7 @@ int bpl_qwen3_ingest(bpl_qwen3 *m, uint32_t i, uint32_t n) {
     if (i >= m->n_w) return BPL_E_RANGE;
     wt *x = &m->w[i];
     if (n > m->stage_bytes || n > x->bytes - x->done) return fail(m, BPL_E_OVERRUN);
-    if (m->n_carry && m->carry_w != i) return fail(m, BPL_E_STATE);      // finish one Q8_0 weight before the next
+    if (m->n_carry && m->carry_w != i) return fail(m, BPL_E_STATE);      // finish one matrix before the next
     const u8 *src = m->stage;
     if (x->kind == K_F32) {
         copy_bytes(x->dst + x->done, src, n);
@@ -327,20 +343,21 @@ int bpl_qwen3_ingest(bpl_qwen3 *m, uint32_t i, uint32_t n) {
             for (u32 k = 0; k < x->K; k++) if (!finite_f32(((float *) x->dst)[k])) return fail(m, BPL_E_NONFINITE_INPUT);
         return BPL_OK;
     }
+    const u32 bb = kind_block(x->kind);
     u32 left = n;
     if (m->n_carry) {
-        u32 take = 34 - m->n_carry < left ? 34 - m->n_carry : left;
+        u32 take = bb - m->n_carry < left ? bb - m->n_carry : left;
         copy_bytes(m->carry + m->n_carry, src, take);
         m->n_carry += take; src += take; left -= take;
-        if (m->n_carry == 34) {
+        if (m->n_carry == bb) {
             m->n_carry = 0;
-            int rc = bpl_tensor_ingest_q8_0(x->t, m->carry, 34);
+            int rc = x->kind == K_Q8 ? bpl_tensor_ingest_q8_0(x->t, m->carry, bb) : bpl_tensor_ingest_k(x->t, m->carry, bb);
             if (rc) return fail(m, rc);
         }
     }
-    u32 whole = left / 34 * 34;
+    u32 whole = left / bb * bb;
     if (whole) {
-        int rc = bpl_tensor_ingest_q8_0(x->t, src, whole);
+        int rc = x->kind == K_Q8 ? bpl_tensor_ingest_q8_0(x->t, src, whole) : bpl_tensor_ingest_k(x->t, src, whole);
         if (rc) return fail(m, rc);
         src += whole; left -= whole;
     }
@@ -353,7 +370,7 @@ int bpl_qwen3_ready(const bpl_qwen3 *m) {
     if (!model_ok(m) || m->failed) return 0;
     for (u32 i = 0; i < m->n_w; i++) {
         if (m->w[i].done != m->w[i].bytes) return 0;
-        if (m->w[i].kind == K_Q8 && bpl_tensor_state(m->w[i].t) != BPL_T_READY) return 0;
+        if (m->w[i].kind != K_F32 && bpl_tensor_state(m->w[i].t) != BPL_T_READY) return 0;
     }
     return m->n_carry == 0;
 }
@@ -373,13 +390,20 @@ static void rmsnorm(const float *x, const float *w, float *y, u32 n, float eps) 
     for (u32 i = 0; i < n; i++) y[i] = x[i] * scale * w[i];
 }
 
-// out (rows x w->rows) = in (rows x w->K) times the weight, one activation row at a time
+// out (rows x w->rows) = in (rows x w->K) times the weight, one activation row at a time. The
+// activations are quantised as ggml does for the weight's type: Q8_0 for Q8_0 weights, Q8_K for k-quants.
 static int matmul(bpl_qwen3 *m, wt *w, const float *in, u32 rows, float *out) {
     for (u32 r = 0; r < rows; r++) {
-        int rc = bpl_quantize_x_q8_0(in + (u64) r * w->K, w->K, m->xq, m->xs, m->o.policy);
-        if (rc) return rc;
-        rc = bpl_matmul_q8_0(w->t, m->xq, m->xs, out + (u64) r * w->rows, 0, w->rows);
-        if (rc) return rc;
+        const float *x = in + (u64) r * w->K;
+        float *o = out + (u64) r * w->rows;
+        int rc;
+        if (w->kind == K_Q8) {
+            if ((rc = bpl_quantize_x_q8_0(x, w->K, m->xq, m->xs, m->o.policy))) return rc;
+            if ((rc = bpl_matmul_q8_0(w->t, m->xq, m->xs, o, 0, w->rows))) return rc;
+        } else {
+            if ((rc = bpl_quantize_x_q8_k(x, w->K, m->xq, m->xd, m->bs))) return rc;
+            if ((rc = bpl_matmul_k(w->t, m->xq, m->xd, m->bs, o, 0, w->rows))) return rc;
+        }
     }
     return BPL_OK;
 }
@@ -498,6 +522,12 @@ static int embed_rows(bpl_qwen3 *m, const int32_t *tok, u32 n, float *out) {
     const u32 D = m->hp.n_embd, nb = D / 32;
     for (u32 r = 0; r < n; r++) {
         if (tok[r] < 0 || (u32) tok[r] >= m->hp.n_vocab) return BPL_E_RANGE;
+        if (e->kind != K_Q8) {               // through m->xq-free scratch inside the model memory, then copied
+            int rc = bpl_dequant_row_k(e->t, (u32) tok[r], m->o_);
+            if (rc) return rc;
+            copy_bytes(out + (u64) r * D, m->o_, 4ull * D);
+            continue;
+        }
         const u8 *row = e->dst + (u64) tok[r] * nb * 34;
         for (u32 b = 0; b < nb; b++) {
             const float d = bpl_fp16_to_f32((uint16_t) (row[b * 34] | (row[b * 34 + 1] << 8)));
@@ -509,9 +539,7 @@ static int embed_rows(bpl_qwen3 *m, const int32_t *tok, u32 n, float *out) {
 
 static int head_row(bpl_qwen3 *m, const float *xn_row, float *logits) {
     wt *h = head(m);
-    int rc = bpl_quantize_x_q8_0(xn_row, h->K, m->xq, m->xs, m->o.policy);
-    if (rc) return rc;
-    rc = bpl_matmul_q8_0(h->t, m->xq, m->xs, m->logit, 0, h->rows);
+    int rc = matmul(m, h, xn_row, 1, m->logit);
     if (rc) return rc;
     copy_bytes(logits, m->logit, 4ull * h->rows);
     return BPL_OK;

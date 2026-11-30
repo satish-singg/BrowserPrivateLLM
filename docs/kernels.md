@@ -1,6 +1,6 @@
 # Kernels
 
-All kernels live in `engine/kernels/q8_0.c` with `fp16.h`, `status.h` and `arena.h`. One source compiles to five WebAssembly builds and a native build for the host CPU.
+The Q8_0 kernels and the tensor registry live in `engine/kernels/q8_0.c`, the k-quant kernels (Q4_K, Q5_K, Q6_K) in `engine/kernels/kquant.c` ([below](#k-quants)), with `fp16.h`, `status.h` and `arena.h`. `q8_0.c` alone compiles to five WebAssembly kernel builds; both are part of the engine builds and the native build.
 
 ## Two layers
 
@@ -70,6 +70,25 @@ bpl_matmul_q8_0(t, xq, xs, out, r0, r1)   only on READY
 - **Registry.** Every live tensor (INGESTING or READY) has a registry entry, kept in the module's static data, that is the authoritative record of what init and ingest established: descriptor address, data pointer, byte size, rows, K, layout and the flags ingest found. The descriptor stores the index of its entry. `bpl_tensor_init_q8_0` first checks that the new descriptor does not overlap any live descriptor or tensor data, before writing a single byte to it, and then that the destination does not overlap any live descriptor or data. `bpl_tensor_invalidate(t)` retires the entry so the memory can be reused.
 - **Descriptor checks on every use.** The descriptor lives in ordinary shared memory, so every checked call re-validates it: in the arena, aligned, magic, state, a valid layout and K, non-zero rows, byte size and block counts consistent with the shape, data aligned, in the arena and disjoint from the descriptor, and every field equal to its registry entry. A descriptor whose data pointer was moved (even to another valid region), whose shape or layout changed, or whose `NEG128` flag was cleared is refused and reported as INVALID by `bpl_tensor_state`; `bpl_tensor_flags` and the relaxed-build rule read the flags from the registry, not from the descriptor.
 - `bpl_tensor_state`, `bpl_tensor_flags` and `bpl_tensor_invalidate` validate the descriptor pointer too: an unreadable descriptor reports UNALLOCATED and no flags, and cannot be invalidated (`BPL_E_STATE`).
+
+## K-quants
+
+Q4_K_M files store most matrices as Q4_K and some (the token embedding, which is also the tied LM head, and half of the `attn_v` and `ffn_down` matrices) as Q6_K; Q5_K is supported too. Their tensors use the same registry and lifecycle, kept as stored in the file:
+
+```text
+bpl_tensor_init_k(t, dst, capacity, rows, K, layout)    layout BPL_LAYOUT_Q4_K (12), Q5_K (13), Q6_K (14);
+                                                         K a multiple of 256
+bpl_tensor_ingest_k(t, src, nbytes)                      whole blocks (144, 176, 210 bytes), in file order;
+                                                         every d (and dmin) must be a finite fp16 value
+bpl_quantize_x_q8_k(x, K, xq, xd, bs)                    Q8_K activations
+bpl_matmul_k(t, xq, xd, bs, out, r0, r1)                 only on a READY k-quant tensor
+bpl_dequant_row_k(t, r, out)                             one row as float32 (the embedding lookup)
+```
+
+- **Activations (Q8_K)**, as ggml's `quantize_row_q8_K_ref`, which every CPU uses: per 256 values, the signed value of largest magnitude `max`, `iscale = -127 / max`, `q = min(127, round-half-even(iscale * x))`, `d = 1 / iscale` kept in float32, and the sum of each 16 values (`bs`). A block of zeros gets `d = 0`. Inf, NaN and a scale that overflows are refused.
+- **Dot product.** Per 256-value super-block the integer sum over sub-blocks of `scale_j * sum(q_w * q_x)` is exact; Q4_K and Q5_K also form `sum_j min_j * bs_j` in integers. The float result is `(fp16(d) * d_x) * isum - (fp16(dmin) * d_x) * msum`, added in super-block order. The scalar and SIMD128 builds compute the same integers and the same float operations in the same order, so every build gives bit-identical results.
+- **Checks.** `bpl_matmul_k` checks what `bpl_matmul_q8_0` checks, and that the activations are what the quantiser produces: no -128, finite scales, and block sums equal to the sums of the values. The Q8_0 matmul refuses k-quant tensors and the k-quant matmul refuses Q8_0 tensors.
+- **Dequantisation** follows ggml's `dequantize_row_q4_K / q5_K / q6_K` operation for operation (`d * sc * q - dmin * m`, and `d * sc * (q - 32)`), so the embedding lookup is exact.
 
 ## Weight layouts
 

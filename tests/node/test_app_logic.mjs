@@ -10,6 +10,7 @@
 //   node tests/node/test_app_logic.mjs PYTHON LLAMA_CPP_DIR
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { Sha256 } from '../../app/sha256.mjs';
 import { renderQwen3, partsText, sample, argmax, splitThinking, messageWithFiles, decodeAttachment, ATTACHMENT_NOTE } from '../../app/chat.mjs';
 
@@ -85,6 +86,18 @@ print(json.dumps(out))
   const a = splitThinking('<think>\nstep one\n</think>\n\nThe answer is 4.'), b = splitThinking('<think>\nstill thinking'), c = splitThinking('Just text');
   check(a.thinking === 'step one' && a.answer === 'The answer is 4.' && b.open && b.thinking === 'still thinking' && c.answer === 'Just text',
         'splitThinking separates reasoning and answer, also while reasoning is open');
+}
+
+// ---- the download catalog matches the pins in config/models.json
+{
+  const { MODELS } = await import('../../app/models.mjs');
+  const cfg = JSON.parse(readFileSync(new URL('../../config/models.json', import.meta.url), 'utf8'));
+  const bad = MODELS.filter((m) => {
+    const c = cfg.models.find((x) => x.id === m.id);
+    const f = c?.files?.[0];
+    return !f || m.url !== `${cfg.hf_endpoint}/${f.repo}/resolve/${f.revision}/${f.path}` || m.size !== f.size || m.sha256 !== f.sha256;
+  });
+  check(MODELS.length >= 2 && !bad.length, `every model in app/models.mjs matches its pin in config/models.json (${bad.map((m) => m.id).join(', ') || 'all'})`);
 }
 
 // ---- attachments

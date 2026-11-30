@@ -71,6 +71,17 @@ _Static_assert(sizeof(block_q8_0) == 34, "block_q8_0 must be 34 bytes");
 
 static inline int bpl_valid_k(u32 K) { return K != 0 && (K % 32) == 0 && K <= BPL_MAX_K; }
 
+// Block geometry of every tensor layout: Q8_0 (GGUF and Rows) has 34-byte blocks of 32 values; the
+// k-quants (kquant.c), stored as in the file, have blocks of 256 values.
+static inline int lay_q8(u32 l) { return l == BPL_LAYOUT_GGUF || l == BPL_LAYOUT_ROWS; }
+static inline int lay_k(u32 l) { return l == BPL_LAYOUT_Q4_K || l == BPL_LAYOUT_Q5_K || l == BPL_LAYOUT_Q6_K; }
+static inline u32 lay_qk(u32 l) { return lay_q8(l) ? 32 : 256; }
+static inline u32 lay_bb(u32 l) {
+    return lay_q8(l) ? 34 : l == BPL_LAYOUT_Q4_K ? 144 : l == BPL_LAYOUT_Q5_K ? 176 : l == BPL_LAYOUT_Q6_K ? 210 : 0;
+}
+static inline int lay_valid_k(u32 l, u32 K) { return (lay_q8(l) || lay_k(l)) && K != 0 && K % lay_qk(l) == 0 && K <= BPL_MAX_K; }
+static inline u64 lay_bytes(u32 l, u32 rows, u32 K) { return (u64)rows * (K / lay_qk(l)) * lay_bb(l); }
+
 // ---------------------------------------------------------------------------------------------
 // Arena (declared in arena.h; defined once here).
 static uintptr_t g_arena_base = 0;
@@ -296,7 +307,6 @@ void matmul_q8_0_rows(const u8 *restrict W, const i8 *restrict xq, const float *
 
 EXPORT(bpl_tensor_sizeof) u32 bpl_tensor_sizeof(void) { return (u32)sizeof(bpl_tensor); }
 
-static inline u64 bpl_q8_bytes(u32 rows, u32 K) { return (u64)rows * ((u64)K + K / 32 * 2); }
 
 // A descriptor that can be read safely: inside the arena, aligned, with our magic.
 static int desc_ok(const bpl_tensor *t) {
@@ -305,8 +315,8 @@ static int desc_ok(const bpl_tensor *t) {
 // Every invariant init established, re-checked before use, because the descriptor lives in ordinary
 // (shared) memory that a host bug could overwrite.
 static int desc_consistent(const bpl_tensor *t) {
-    return bpl_valid_k(t->K) && t->rows != 0 && (t->layout == BPL_LAYOUT_GGUF || t->layout == BPL_LAYOUT_ROWS) &&
-           t->bytes == bpl_q8_bytes(t->rows, t->K) && t->blocks_total == (u64)t->rows * (t->K / 32) &&
+    return lay_valid_k(t->layout, t->K) && t->rows != 0 &&
+           t->bytes == lay_bytes(t->layout, t->rows, t->K) && t->blocks_total == (u64)t->rows * (t->K / lay_qk(t->layout)) &&
            t->blocks_done <= t->blocks_total && bpl_aligned(t->data, 2) && bpl_in_arena(t->data, t->bytes) &&
            !bpl_overlap(t, sizeof *t, t->data, t->bytes);
 }
@@ -335,6 +345,9 @@ static int tensor_ready(const bpl_tensor *t) {
     return desc_ok(t) && t->state == BPL_T_READY && desc_consistent(t) && t->blocks_done == t->blocks_total && bound(t);
 }
 
+// For kquant.c: a READY tensor of this layout.
+int bpl_tensor_ready_as(const bpl_tensor *t, u32 layout) { return bpl_arena_ok() && tensor_ready(t) && t->layout == layout; }
+
 // Unknown or unreadable descriptors report UNALLOCATED and no flags; flags come from the registry.
 EXPORT(bpl_tensor_state) u32 bpl_tensor_state(const bpl_tensor *t) {
     if (!bpl_arena_ok() || !desc_ok(t)) return BPL_T_UNALLOCATED;
@@ -348,15 +361,20 @@ EXPORT(bpl_tensor_flags) u32 bpl_tensor_flags(const bpl_tensor *t) {
 EXPORT(bpl_tensor_bytes_needed)
 u32 bpl_tensor_bytes_needed(u32 rows, u32 K) {   // 0 if invalid or above 4 GiB
     if (!bpl_valid_k(K) || rows == 0) return 0;
-    u64 b = bpl_q8_bytes(rows, K);
+    u64 b = lay_bytes(BPL_LAYOUT_GGUF, rows, K);
+    return b > 0xFFFFFFFFu ? 0 : (u32)b;
+}
+EXPORT(bpl_tensor_bytes_needed_k)
+u32 bpl_tensor_bytes_needed_k(u32 rows, u32 K, u32 layout) {   // 0 if invalid or above 4 GiB
+    if (!lay_k(layout) || !lay_valid_k(layout, K) || rows == 0) return 0;
+    u64 b = lay_bytes(layout, rows, K);
     return b > 0xFFFFFFFFu ? 0 : (u32)b;
 }
 
 // Prepare a tensor of rows x K Q8_0 weights whose data will live at dst (capacity bytes available).
 // t must be 8-byte aligned and dst 2-byte aligned (the Rows layout reads its scales as u16). If t
 // overlaps another live tensor's descriptor or data, nothing is written and BPL_E_ALIAS is returned.
-EXPORT(bpl_tensor_init_q8_0)
-i32 bpl_tensor_init_q8_0(bpl_tensor *t, u8 *dst, u32 capacity, u32 rows, u32 K, u32 layout) {
+static i32 tensor_init(bpl_tensor *t, u8 *dst, u32 capacity, u32 rows, u32 K, u32 layout, int kq) {
     if (!bpl_arena_ok()) return BPL_E_ARENA;
     if (!bpl_aligned(t, _Alignof(bpl_tensor))) return BPL_E_ALIGN;
     if (!bpl_in_arena(t, sizeof *t)) return BPL_E_BOUNDS;
@@ -370,10 +388,10 @@ i32 bpl_tensor_init_q8_0(bpl_tensor *t, u8 *dst, u32 capacity, u32 rows, u32 K, 
     if (own != BPL_MAX_TENSORS) g_reg[own].t = 0;   // re-init retires the old entry
     t->magic = BPL_TENSOR_MAGIC; t->state = BPL_T_INVALID; t->flags = 0; t->data = dst; t->slot = BPL_MAX_TENSORS; t->reserved = 0;
     t->rows = rows; t->K = K; t->layout = layout; t->blocks_done = 0; t->bytes = 0; t->blocks_total = 0;
-    if (!bpl_valid_k(K)) return BPL_E_BAD_K;
-    if (rows == 0 || (layout != BPL_LAYOUT_GGUF && layout != BPL_LAYOUT_ROWS)) return BPL_E_RANGE;
+    if (kq ? !(K != 0 && K % 256 == 0 && K <= BPL_MAX_K) : !bpl_valid_k(K)) return BPL_E_BAD_K;
+    if (rows == 0 || !(kq ? lay_k(layout) : lay_q8(layout))) return BPL_E_RANGE;
     if (!bpl_aligned(dst, 2)) return BPL_E_ALIGN;
-    u64 bytes = bpl_q8_bytes(rows, K);   // identical for both layouts
+    u64 bytes = lay_bytes(layout, rows, K);   // identical for both Q8_0 layouts
     if (bytes > capacity || !bpl_in_arena(dst, bytes)) return BPL_E_BOUNDS;
     if (bpl_overlap(t, sizeof *t, dst, bytes)) return BPL_E_ALIAS;
     u32 slot = g_reg_n;
@@ -384,11 +402,23 @@ i32 bpl_tensor_init_q8_0(bpl_tensor *t, u8 *dst, u32 capacity, u32 rows, u32 K, 
     }
     if (slot == BPL_MAX_TENSORS) return BPL_E_FULL;
     if (slot == g_reg_n) g_reg_n++;
-    t->bytes = bytes; t->blocks_total = (u64)rows * (K / 32); t->slot = slot;
+    t->bytes = bytes; t->blocks_total = (u64)rows * (K / lay_qk(layout)); t->slot = slot;
     bpl_reg_entry e = { t, dst, bytes, rows, K, layout, 0 };
     g_reg[slot] = e;
     t->state = BPL_T_INGESTING;
     return BPL_OK;
+}
+
+EXPORT(bpl_tensor_init_q8_0)
+i32 bpl_tensor_init_q8_0(bpl_tensor *t, u8 *dst, u32 capacity, u32 rows, u32 K, u32 layout) {
+    return tensor_init(t, dst, capacity, rows, K, layout, 0);
+}
+
+// The same for a k-quant tensor (layout BPL_LAYOUT_Q4_K, Q5_K or Q6_K): K a multiple of 256, data
+// stored as in the file.
+EXPORT(bpl_tensor_init_k)
+i32 bpl_tensor_init_k(bpl_tensor *t, u8 *dst, u32 capacity, u32 rows, u32 K, u32 layout) {
+    return tensor_init(t, dst, capacity, rows, K, layout, 1);
 }
 
 // Mark a tensor unusable (e.g. the loader aborts a download, or its memory is about to be reused).
@@ -411,7 +441,7 @@ i32 bpl_tensor_ingest_q8_0(bpl_tensor *t, const u8 *src, u32 nbytes) {
     if (!desc_ok(t) || t->state != BPL_T_INGESTING) return BPL_E_STATE;
     i32 err = BPL_OK;
     u64 nblocks = nbytes / 34;
-    if (!desc_consistent(t) || !bound(t)) err = BPL_E_STATE;
+    if (!desc_consistent(t) || !bound(t) || !lay_q8(t->layout)) err = BPL_E_STATE;
     else if (nbytes % 34 != 0) err = BPL_E_PARTIAL_BLOCK;
     else if (nblocks > t->blocks_total - t->blocks_done) err = BPL_E_OVERRUN;
     else if (!bpl_in_arena(src, nbytes)) err = BPL_E_BOUNDS;
@@ -459,6 +489,35 @@ i32 bpl_tensor_ingest_q8_0(bpl_tensor *t, const u8 *src, u32 nbytes) {
     return BPL_OK;
 }
 
+// Ingest the next chunk of whole k-quant blocks, in file order, for a tensor from bpl_tensor_init_k.
+// The block scales (d, and dmin for Q4_K and Q5_K) must be finite fp16 values; the whole chunk is
+// validated before anything is written; any error makes the tensor INVALID; READY after the last block.
+EXPORT(bpl_tensor_ingest_k)
+i32 bpl_tensor_ingest_k(bpl_tensor *t, const u8 *src, u32 nbytes) {
+    if (!bpl_arena_ok()) return BPL_E_ARENA;
+    if (!desc_ok(t) || t->state != BPL_T_INGESTING) return BPL_E_STATE;
+    i32 err = BPL_OK;
+    u32 bb = lay_bb(t->layout);
+    if (!desc_consistent(t) || !bound(t) || !lay_k(t->layout)) err = BPL_E_STATE;
+    else if (nbytes % bb != 0) err = BPL_E_PARTIAL_BLOCK;
+    else if (nbytes / bb > t->blocks_total - t->blocks_done) err = BPL_E_OVERRUN;
+    else if (!bpl_in_arena(src, nbytes)) err = BPL_E_BOUNDS;
+    else if (bpl_overlap(src, nbytes, t->data, t->bytes) || bpl_overlap(src, nbytes, t, sizeof *t)) err = BPL_E_ALIAS;
+    if (err) { t->state = BPL_T_INVALID; return err; }
+    u64 nblocks = nbytes / bb;
+    for (u64 i = 0; i < nblocks; i++) {                 // pass 1: the scales
+        const u8 *b = src + i * bb;
+        u16 d = t->layout == BPL_LAYOUT_Q6_K ? (u16)(b[208] | (b[209] << 8)) : (u16)(b[0] | (b[1] << 8));
+        u16 dm = t->layout == BPL_LAYOUT_Q6_K ? 0 : (u16)(b[2] | (b[3] << 8));
+        if (!bpl_fp16_is_finite(d) || !bpl_fp16_is_finite(dm)) { t->state = BPL_T_INVALID; return BPL_E_NONFINITE_SCALE; }
+    }
+    u8 *dst = t->data + t->blocks_done * bb;            // pass 2: copy, as stored in the file
+    for (u64 i = 0; i < nbytes; i++) dst[i] = src[i];
+    t->blocks_done += nblocks;
+    if (t->blocks_done == t->blocks_total) t->state = BPL_T_READY;
+    return BPL_OK;
+}
+
 // Checked matmul: out[r] for r in [r0, r1). out points at element 0 of the full output vector, which
 // must lie in the arena up to element r1 (checked before any pointer arithmetic); only out[r0..r1) is
 // written. xq and xs must come from bpl_quantize_x_q8_0: an int8 of -128, or a scale that is negative,
@@ -467,7 +526,7 @@ i32 bpl_tensor_ingest_q8_0(bpl_tensor *t, const u8 *src, u32 nbytes) {
 EXPORT(bpl_matmul_q8_0)
 i32 bpl_matmul_q8_0(const bpl_tensor *t, const i8 *xq, const float *xs, float *out, u32 r0, u32 r1) {
     if (!bpl_arena_ok()) return BPL_E_ARENA;
-    if (!tensor_ready(t)) return BPL_E_STATE;
+    if (!tensor_ready(t) || !lay_q8(t->layout)) return BPL_E_STATE;
     if (r0 > r1 || r1 > t->rows) return BPL_E_RANGE;
     if (!bpl_aligned(xs, 4) || !bpl_aligned(out, 4)) return BPL_E_ALIGN;
     u32 K = t->K; u64 nb = K / 32;

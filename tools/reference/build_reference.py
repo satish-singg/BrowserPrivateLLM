@@ -10,6 +10,7 @@ For each model, into reference/<id>/:
   deq/<prompt>.npy          float64 forward pass on dequantized weights, f32 logits for every row
   deq/<prompt>_q8emu.npy    the same with llama.cpp's activation quantisation emulated
   deq/<prompt>.json         how far llama.cpp is from both (whole model, reported)
+  deq/<first>_kv_f16.*      the same for the fp16 KV cache run, with K and V rounded to fp16 in the reference
   layers/<prompt>.layers.bin  llama.cpp's output of every sub-layer and the residual after it (bpl_reference layers)
   layers/<prompt>.json      layer-local comparison (the strict cross-check, gated)
   summary.json              versions, machine, quantiser policy, prompts, generated text, all metrics
@@ -236,6 +237,19 @@ def main():
             step(sdir, f"float64_reference_{n}", {**minp, "llama_output": sha_file(bin_n), "policy": policy},
                  [script("qwen3_numpy.py"), script("qwen3_model.py"), script("ggml_emul.py"), script("refbin.py")],
                  [npy, npy.removesuffix(".npy") + "_q8emu.npy", rj], deq)
+        bin_k = os.path.join(out, "kv_f16", names[0] + ".bin")
+        if os.path.exists(bin_k):
+            npy, rj = os.path.join(out, "deq", names[0] + "_kv_f16.npy"), os.path.join(out, "deq", names[0] + "_kv_f16.json")
+
+            def deq_kv(npy=npy, rj=rj):
+                if os.path.exists(rj):
+                    os.remove(rj)
+                run([py, script("qwen3_numpy.py"), a.llama_dir, path, bin_k, npy, "--report", rj, "--policy", policy, "--kv-f16"], gate=True)
+                em = json.load(open(rj))["emulated"]
+                print(f"    {names[0]} (fp16 KV): whole model (reported): emulated rel L2 {em['max_rel_l2']:.4f} cos {em['min_cosine']:.5f}")
+            step(sdir, f"float64_reference_kv_f16_{names[0]}", {**minp, "llama_output": sha_file(bin_k), "policy": policy},
+                 [script("qwen3_numpy.py"), script("qwen3_model.py"), script("ggml_emul.py"), script("refbin.py")],
+                 [npy, npy.removesuffix(".npy") + "_q8emu.npy", rj], deq_kv)
 
         tdir = os.path.join(root, "reference", "tokenizer", tok_id)
         tsdir = os.path.join(tdir, "steps")
