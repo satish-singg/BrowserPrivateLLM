@@ -18,6 +18,7 @@
   5. no errors on the page or in the console (CSP violations included).
 
   test_app.py ROOT CHROME_EXECUTABLE        exit code 1 on failure
+  test_app.py ROOT bundled                  the same with Playwright's own Chromium
 """
 import hashlib
 import os
@@ -82,7 +83,7 @@ try:
         except OSError:
             time.sleep(0.1)
     with sync_playwright() as p:
-        browser = p.chromium.launch(executable_path=CHROME, headless=True)
+        browser = p.chromium.launch(headless=True) if CHROME == "bundled" else p.chromium.launch(executable_path=CHROME, headless=True)
         ctx = browser.new_context()
         errors = []
         ctx.route("**/app/models.mjs", lambda r: r.fulfill(status=200, body=CATALOG, headers={"Content-Type": "text/javascript"}))
