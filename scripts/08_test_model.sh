@@ -6,7 +6,8 @@
 #     (every header prefix and truncation, 20,000 corrupted headers) with undefined-behaviour traps on;
 #   * layer-local: every engine sub-layer on llama.cpp's own input, per prompt (the strict check);
 #   * whole model: teacher-forced logits on every recorded row and free-running greedy decoding, per
-#     prompt, plus single-token prefill and the fp16 KV cache on the first prompt.
+#     prompt, plus single-token prefill (bit-identical to batched) and the fp16 KV cache on the first
+#     prompt; the logit gates are scaled by the float64 reference's distance from llama.cpp (deq/).
 # Models the runtime does not support yet are reported and skipped (Q4_K_M is phase 5).
 # Resumable: a step whose binary and inputs are unchanged is not run again (its saved result is shown).
 #   bash scripts/08_test_model.sh
@@ -104,14 +105,16 @@ for entry in "${MODELS[@]}"; do
     step "$mid/layers_$p" "layer-local $p" "$gguf" "$ref/layers/$p.layers.bin" "$ref/batch/$p.bin" -- \
       "$OUT/test_qwen3" layers "$gguf" "$ref/layers/$p.layers.bin" "$ref/batch/$p.bin" "$policy"
   done
-  run_gen() {   # VARIANT_DIR PROMPT KV PREFILL LABEL
-    local j="$OUT/results/$mid/gen_$1_$2.json"
-    step "$mid/gen_$1_$2" "$5" "$gguf" "$ref/$1/$2.bin" -- \
-      bash -c "'$OUT/test_qwen3' generate '$gguf' '$ref/$1/$2.bin' '$policy' $3 $4 '$j' && '$PY' '$BPL_ROOT/tools/reference/check_qwen3_generate.py' '$j'"
+  run_gen() {   # VARIANT_DIR PROMPT KV PREFILL LABEL [EXTRA_CHECK_ARGS...]
+    local v="$1" p="$2" kv="$3" pre="$4" label="$5"; shift 5
+    local j="$OUT/results/$mid/gen_${v}_$p.json" deq="$ref/deq/$p.json"
+    step "$mid/gen_${v}_$p" "$label" "$gguf" "$ref/$v/$p.bin" "$deq" "$@" -- \
+      bash -c "'$OUT/test_qwen3' generate '$gguf' '$ref/$v/$p.bin' '$policy' $kv $pre '$j' && '$PY' '$BPL_ROOT/tools/reference/check_qwen3_generate.py' '$j' '$deq' ${*:+--same-as '$*'}"
   }
   for p in "${names[@]}"; do run_gen batch "$p" f32 batch "whole model $p"; done
-  [[ -f "$ref/single/${names[0]}.bin" ]] && run_gen single "${names[0]}" f32 single "single-token prefill ${names[0]}"
-  [[ -f "$ref/kv_f16/${names[0]}.bin" ]] && run_gen kv_f16 "${names[0]}" f16 batch "fp16 KV cache ${names[0]}"
+  first="${names[0]}"
+  [[ -f "$ref/single/$first.bin" ]] && run_gen single "$first" f32 single "single-token prefill $first" "$OUT/results/$mid/gen_batch_$first.json"
+  [[ -f "$ref/kv_f16/$first.bin" ]] && run_gen kv_f16 "$first" f16 batch "fp16 KV cache $first"
 done
 
 if (( FAILED )); then echo "[08_test_model] $FAILED step(s) FAILED"; exit 1; fi

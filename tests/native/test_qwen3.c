@@ -228,8 +228,11 @@ static int run_generate(const char *model, const char *refp, const char *pol, co
     double t0 = now();
     if (bpl_qwen3_eval(m, seq, (uint32_t) r.rows, 0, lg, 1)) die("eval failed", 0);
     double t_tf = now() - t0;
+    uint64_t hash = 1469598103934665603ull;            // FNV-1a over every teacher-forced logit's bits
+    for (size_t i = 0; i < (size_t) r.rows * V * 4; i++) hash = (hash ^ ((const unsigned char *) lg)[i]) * 1099511628211ull;
     FILE *o = fopen(outp, "w");
-    fprintf(o, "{\"rows\": %d, \"n_prompt\": %d, \"n_gen\": %d, \"full_rows\": %d, \"teacher_forced\": [", r.rows, r.n_prompt, r.n_gen, r.full_rows);
+    fprintf(o, "{\"rows\": %d, \"n_prompt\": %d, \"n_gen\": %d, \"full_rows\": %d, \"logits_hash\": \"%016llx\", \"teacher_forced\": [",
+            r.rows, r.n_prompt, r.n_gen, r.full_rows, (unsigned long long) hash);
     for (int i = 0; i < r.rows; i++) {
         const float *ours = lg + (size_t) i * V;
         int top = bpl_argmax(ours, (uint32_t) V);
