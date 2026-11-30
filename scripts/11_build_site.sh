@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# 11_build_site.sh - assembles the static site that GitHub Pages publishes (the CI workflow pages.yml runs
+# it), in build/site/:
+#   index.html                     the front door (link-preview tags, then on to app/)
+#   app/                           the app, as in the repository
+#   build/engine_scalar.wasm       the engines the app loads
+#   build/engine_simd.wasm
+#   manifest.json                  SHA-256 and size of every file, and the source commit
+#   .nojekyll                      serve the files as they are
+# The site is rebuilt from scratch every time, so it is always the current source (nothing to resume).
+#   bash scripts/11_build_site.sh               build it
+#   bash scripts/11_build_site.sh --serve 8090  build it and preview it at http://127.0.0.1:8090/ with a plain
+#                                               static server that sends no headers, as GitHub Pages does
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+bpl_log_start 11_build_site
+SERVE=""
+while (($#)); do
+  case "$1" in
+    --serve) SERVE="$2"; shift 2 ;;
+    *) echo "[11_build_site] unknown argument $1"; exit 1 ;;
+  esac
+done
+bash "$BPL_ROOT/scripts/03_build_engine.sh" | tail -1
+SITE="$BPL_BUILD/site"
+rm -rf "$SITE"
+mkdir -p "$SITE/build"
+cp -R "$BPL_ROOT/app" "$SITE/app"
+cp "$BPL_BUILD/engine_scalar.wasm" "$BPL_BUILD/engine_simd.wasm" "$SITE/build/"
+cp "$BPL_ROOT/tools/pages/index.html" "$SITE/index.html"
+touch "$SITE/.nojekyll"
+COMMIT="$(git -C "$BPL_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+python3 - "$SITE" "$COMMIT" <<'PY'
+import hashlib, json, os, sys
+site, commit = sys.argv[1], sys.argv[2]
+files = {}
+for d, _, names in os.walk(site):
+    for n in sorted(names):
+        p = os.path.join(d, n)
+        rel = os.path.relpath(p, site)
+        if rel == "manifest.json":
+            continue
+        b = open(p, "rb").read()
+        files[rel] = {"bytes": len(b), "sha256": hashlib.sha256(b).hexdigest()}
+json.dump({"commit": commit, "files": dict(sorted(files.items()))}, open(os.path.join(site, "manifest.json"), "w"), indent=1)
+print(f"[11_build_site] {len(files)} files, {sum(f['bytes'] for f in files.values()) / 2**20:.1f} MiB, commit {commit[:12]}")
+PY
+echo "[11_build_site] Finished: the site is in $SITE"
+if [[ -n "$SERVE" ]]; then
+  echo "[11_build_site] Previewing at http://127.0.0.1:$SERVE/ (Ctrl+C to stop)"
+  python3 -m http.server "$SERVE" --bind 127.0.0.1 --directory "$SITE"
+fi

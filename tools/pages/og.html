@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<!-- og.html - the link-preview card (1200 x 630), rendered once to app/og.png (a headless-browser screenshot at 1200 x 630) and committed. -->
+<html><head><meta charset="utf-8"><style>
+  * { box-sizing: border-box; margin: 0; }
+  body { width: 1200px; height: 630px; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #f6f6f3; color: #1c1d1b; display: flex; overflow: hidden; }
+  .left { width: 640px; padding: 72px 0 64px 76px; display: flex; flex-direction: column; }
+  .brand { display: flex; align-items: center; gap: 14px; font-weight: 700; font-size: 26px; color: #2f6f5e; }
+  .brand svg { width: 44px; height: 44px; }
+  h1 { font-size: 64px; line-height: 1.05; letter-spacing: -0.03em; margin-top: 44px; }
+  h1 span { color: #2f6f5e; }
+  p { font-size: 25px; line-height: 1.4; color: #5d5f59; margin-top: 24px; max-width: 520px; }
+  .tags { margin-top: auto; display: flex; gap: 10px; flex-wrap: wrap; }
+  .tags span { font-size: 18px; font-weight: 600; padding: 8px 16px; border-radius: 999px; background: #e3efe9; color: #2f6f5e; }
+  .right { flex: 1; position: relative; padding: 70px 70px 0 10px; }
+  .window { background: #fff; border: 1px solid #e2e2dc; border-radius: 22px; box-shadow: 0 20px 60px rgba(0,0,0,.08); padding: 22px 24px; height: 520px; display: flex; flex-direction: column; gap: 16px; }
+  .pill { align-self: center; font-size: 15px; border: 1px solid #e2e2dc; border-radius: 999px; padding: 6px 14px; display: flex; gap: 8px; align-items: center; color: #3a3b38; }
+  .pill i { width: 9px; height: 9px; border-radius: 50%; background: #34a37a; }
+  .user { align-self: flex-end; background: #e9efe9; border-radius: 18px 18px 4px 18px; padding: 12px 16px; font-size: 18px; max-width: 360px; }
+  .bot { font-size: 18px; line-height: 1.5; color: #2b2c29; }
+  .code { background: #f1f1ec; border: 1px solid #e2e2dc; border-radius: 12px; padding: 12px 14px; font: 15px/1.55 ui-monospace, Menlo, Consolas, monospace; color: #2b2c29; }
+  .input { margin-top: auto; border: 1px solid #2f6f5e; border-radius: 18px; padding: 12px 16px; font-size: 16px; color: #9a9c95; display: flex; justify-content: space-between; align-items: center; }
+  .input b { width: 34px; height: 34px; border-radius: 50%; background: #2f6f5e; display: inline-block; }
+</style></head><body>
+  <div class="left">
+    <div class="brand"><svg viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#2f6f5e"/><path d="M10 15v-3a6 6 0 0 1 12 0v3" fill="none" stroke="#fff" stroke-width="2.5"/><rect x="8" y="15" width="16" height="11" rx="2.5" fill="#fff"/></svg>BrowsePrivateLLM</div>
+    <h1>An LLM that runs <span>in your browser</span></h1>
+    <p>Qwen3 on a from-scratch WebAssembly engine. Downloads once. Nothing you type leaves your computer.</p>
+    <div class="tags"><span>No server</span><span>No account</span><span>Open model</span><span>Private</span></div>
+  </div>
+  <div class="right"><div class="window">
+    <div class="pill"><i></i>Qwen3-0.6B · running on this device</div>
+    <div class="user">Write a Python palindrome check</div>
+    <div class="bot">Here is a simple version:</div>
+    <div class="code">def is_palindrome(s):<br>&nbsp;&nbsp;&nbsp;&nbsp;s = s.lower()<br>&nbsp;&nbsp;&nbsp;&nbsp;return s == s[::-1]</div>
+    <div class="bot">It compares the string with its reverse.</div>
+    <div class="input">Message Qwen3-0.6B…<b></b></div>
+  </div></div>
+</body></html>

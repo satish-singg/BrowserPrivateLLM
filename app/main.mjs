@@ -374,6 +374,9 @@ document.addEventListener('drop', (e) => {
   if (e.dataTransfer.files.length) attachFiles([...e.dataTransfer.files]);
 });
 
+// Devices that report 4 GB of memory or less start with the smallest context.
+if (navigator.deviceMemory && navigator.deviceMemory <= 4) $('nCtx').value = '4096';
+
 // start: the engine, then what is stored
 (async () => {
   const rid = request('init');

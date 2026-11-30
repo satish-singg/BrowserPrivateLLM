@@ -1,5 +1,7 @@
 # BrowsePrivateLLM
 
+**Try it: [satish-singg.github.io/BrowserPrivateLLM](https://satish-singg.github.io/BrowserPrivateLLM/)** (a desktop browser with about 2 GB of free memory; the model downloads once, 378 or 610 MiB).
+
 A from-scratch CPU inference engine for GGUF language models, compiled to WebAssembly, that runs in a browser tab with no server, no GPU and no API key. The goals are numerical parity with llama.cpp that anyone can check, privacy controls the browser enforces rather than promises, and local document retrieval with the same engine.
 
 The first target model is Qwen3-0.6B. The kernels are C (`wasm_simd128.h` intrinsics) built by `zig cc` for `wasm32-freestanding` with no libc and no libm; the same source also builds natively for parity tests.
@@ -15,7 +17,7 @@ The first target model is Qwen3-0.6B. The kernels are C (`wasm_simd128.h` intrin
 
 - **WebAssembly engine.** The whole engine as one 115 KB module with a plain JavaScript host; in Node the scalar build reproduces the native engine bit for bit and the SIMD build passes the same gates against llama.cpp.
 
-- **Browser app.** A chat page that downloads Qwen3-0.6B once into the browser's private storage (resumable, SHA-256 checked) or reads a GGUF file you pick, and runs it in the tab with the WebAssembly engine ([docs/app.md](docs/app.md)). Threads, which will make it several times faster, are next. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`).
+- **Browser app.** A chat page that downloads Qwen3-0.6B (Q4_K_M or Q8_0) once into the browser's private storage (resumable, SHA-256 checked) or reads a GGUF file you pick, and runs it in the tab with the WebAssembly engine ([docs/app.md](docs/app.md)). Threads, which will make it several times faster, are next. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`); when they pass on `main`, the site is published to GitHub Pages (`.github/workflows/pages.yml`).
 
 The phases are in [docs/roadmap.md](docs/roadmap.md).
 
@@ -94,6 +96,7 @@ BrowserPrivateLLM/
 | `08_test_model.sh` | GGUF reader against `inventory.json` (and fuzzed on the tiny models); the Qwen3 runtime layer-local and whole-model against llama.cpp for every model with reference data, natively and as WebAssembly; `--models ID,...` |
 | `09_serve_app.sh` | Builds the engine if needed and serves the app at `http://127.0.0.1:8080/app/` (`--port N`); says so if it is already being served |
 | `10_test_app.sh` | The app's logic in Node, then the whole app in headless Chrome with the tiny model |
+| `11_build_site.sh` | Assembles the static site GitHub Pages publishes in `build/site/` (`--serve N` previews it with a plain static server) |
 
 ## Documentation
 
