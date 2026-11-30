@@ -15,7 +15,7 @@ The first target model is Qwen3-0.6B. The kernels are C (`wasm_simd128.h` intrin
 
 - **WebAssembly engine.** The whole engine as one 115 KB module with a plain JavaScript host; in Node the scalar build reproduces the native engine bit for bit and the SIMD build passes the same gates against llama.cpp.
 
-The browser app (download into the browser's storage, then chat) is the next phase. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`).
+- **Browser app.** A chat page that downloads Qwen3-0.6B once into the browser's private storage (resumable, SHA-256 checked) or reads a GGUF file you pick, and runs it in the tab with the WebAssembly engine ([docs/app.md](docs/app.md)). Threads, which will make it several times faster, are next. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`).
 
 The phases are in [docs/roadmap.md](docs/roadmap.md).
 
@@ -29,6 +29,12 @@ cd BrowserPrivateLLM
 bash scripts/00_setup.sh            # pinned Zig 0.17.1 into .venv/ (or .tools/zig/)
 bash scripts/05_test_node.sh        # builds every kernel variant and runs the kernel tests
 bash scripts/07_bench.sh            # benchmarks, saved to benchmarks/results/
+```
+
+The chat app in your browser (Chrome, Edge or Firefox on the same computer):
+
+```bash
+bash scripts/09_serve_app.sh        # then open http://127.0.0.1:8080/app/
 ```
 
 Reference data, on a machine that can reach huggingface.co:
@@ -52,15 +58,18 @@ BrowserPrivateLLM/
 ├── engine/tokenizer/      tokenizer.c, tokenizer.h, unicode_tables.h (generated)
 ├── engine/gguf/           gguf.c, gguf.h
 ├── engine/runtime/        qwen3.c, qwen3.h, bpl_math.h
-├── app/                   engine.mjs (JavaScript host of the WebAssembly engine, shared by tests and the app)
+├── app/                   the browser app: index.html, main.mjs, worker.mjs, engine.mjs (host of the WebAssembly
+│                          engine, shared with the tests), chat.mjs, sha256.mjs, models.mjs
 ├── tests/native/          test_kernels.c, test_arena_tu.c, test_tokenizer.c, test_gguf.c, test_qwen3.c
 ├── tests/node/            common.mjs, pool.mjs, pool_worker.mjs, test_*.mjs, bench_q8_0.mjs
+├── tests/browser/         test_app.py (the app in headless Chrome)
 ├── tests/reference/       test_fetch_models.py, test_act_emulation.py
 ├── tests/tokenizer/       qwen3_fixture.jsonl.gz (from the real-model reference run), qwen3_overlay.json
 ├── tools/reference/       fetch_models.py, bpl_reference.cpp + CMakeLists.txt, build_reference.py, qwen3_model.py,
 │                          qwen3_layers.py, qwen3_numpy.py, ggml_emul.py, gguf_inventory.py, tokenizer_corpus.py,
 │                          tok_vectors.py, check_gguf_reader.py, check_qwen3_generate.py, make_tiny_qwen3.py, refbin.py
 ├── tools/unicode/         gen_unicode_tables.py
+├── tools/serve_app.py     local static server for the app
 ├── config/                models.json (pinned files), reference_prompts.json
 ├── .github/workflows/     test.yml
 ├── scripts/               lib.sh and the numbered scripts below
@@ -83,6 +92,8 @@ BrowserPrivateLLM/
 | `06_test_tokenizer.sh` | Tokenizer tests natively and as WebAssembly: Unicode tables against the oracle, lossy UTF-8, the committed Qwen3 fixture, the tiny model's fixture, and every fetched model on its own vocabulary |
 | `07_bench.sh` | Single-thread benchmark on every Qwen3-0.6B tensor shape (synthetic, and real tensors when the model is present), then 1-8 workers on a 272 MiB matrix |
 | `08_test_model.sh` | GGUF reader against `inventory.json` (and fuzzed on the tiny models); the Qwen3 runtime layer-local and whole-model against llama.cpp for every model with reference data, natively and as WebAssembly; `--models ID,...` |
+| `09_serve_app.sh` | Builds the engine if needed and serves the app at `http://127.0.0.1:8080/app/` (`--port N`); says so if it is already being served |
+| `10_test_app.sh` | The app's logic in Node, then the whole app in headless Chrome with the tiny model |
 
 ## Documentation
 
@@ -90,6 +101,7 @@ BrowserPrivateLLM/
 - [docs/kernels.md](docs/kernels.md): checked API, tensor lifecycle, layouts, builds and their numerical guarantees
 - [docs/tokenizer.md](docs/tokenizer.md): encoding steps, the Unicode data and its versions, memory, decoding
 - [docs/runtime.md](docs/runtime.md): the GGUF reader's validation and the Qwen3 runtime's operations
+- [docs/app.md](docs/app.md): the browser app, where the model is stored, and how a conversation is run
 - [docs/testing.md](docs/testing.md): every correctness gate, tolerance types and the benchmark method
 - [docs/reference-data.md](docs/reference-data.md): what phase 2 produces, file formats, how to run it
 - [docs/privacy.md](docs/privacy.md): what the app enforces, what it only observes, storage encryption, documents

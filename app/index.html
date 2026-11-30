@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BrowsePrivateLLM</title>
+<style>
+  :root { --bg: #f7f7f5; --panel: #fff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e3e2dd; --accent: #2f5d50; --think: #8a8a84; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #161615; --panel: #1f1f1d; --ink: #ecece8; --muted: #9a9a93; --line: #33332f; --accent: #7fb8a6; --think: #8d8d86; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  main { max-width: 860px; margin: 0 auto; padding: 20px 16px 140px; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: 20px; margin: 0; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin: 14px 0; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  button, select, input[type=number] { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 8px; padding: 6px 12px; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; }
+  progress { width: 100%; height: 8px; }
+  #chat .msg { margin: 14px 0; white-space: pre-wrap; word-wrap: break-word; scroll-margin-bottom: 190px; }
+  #chat .user { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+  #chat .think { color: var(--think); font-size: 13px; border-left: 3px solid var(--line); padding-left: 10px; margin-bottom: 6px; }
+  #chat .stats { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  footer { position: fixed; left: 0; right: 0; bottom: 0; background: var(--bg); border-top: 1px solid var(--line); }
+  footer .inner { max-width: 860px; margin: 0 auto; padding: 10px 16px; }
+  textarea { width: 100%; font: inherit; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--panel); color: var(--ink); resize: vertical; min-height: 52px; }
+  .err { color: #b3261e; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>BrowsePrivateLLM</h1>
+    <span class="muted" id="engineInfo">starting the engine...</span>
+  </header>
+
+  <section class="panel" id="setup">
+    <div class="row" id="storedRow"></div>
+    <div class="row" style="margin-top:10px">
+      <label class="muted">or use a GGUF file from this computer: <input type="file" id="file" accept=".gguf"></label>
+    </div>
+    <div id="progressBox" hidden style="margin-top:10px"><div class="muted" id="progressText"></div><progress id="progress" max="1" value="0"></progress></div>
+    <div class="muted" id="modelInfo" style="margin-top:8px"></div>
+    <div class="err" id="err"></div>
+  </section>
+
+  <div id="chat"></div>
+</main>
+<footer><div class="inner">
+  <textarea id="input" placeholder="Load a model, then type a message (Enter to send, Shift+Enter for a new line)" disabled></textarea>
+  <div class="row" style="margin-top:6px; justify-content: space-between">
+    <div class="row">
+      <label class="muted"><input type="checkbox" id="thinking"> think first</label>
+      <label class="muted">sampling <select id="sampling"><option value="recommended">recommended</option><option value="greedy">greedy</option></select></label>
+      <label class="muted">max tokens <input type="number" id="maxTokens" value="512" min="16" max="3000" step="16" style="width:80px"></label>
+    </div>
+    <div class="row">
+      <button id="newChat">New chat</button>
+      <button id="stop" disabled>Stop</button>
+      <button id="send" class="primary" disabled>Send</button>
+    </div>
+  </div>
+  <div class="muted" style="margin-top:4px">Everything runs in this tab. After the model is stored, nothing you type leaves this computer.</div>
+</div></footer>
+<script type="module" src="main.mjs"></script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 # Testing
 
-Every comparison uses a reference with the same weights, so quantisation error is never counted against the engine. Gates are checked on every output element, never on a sample, and each gate states which kind of tolerance it uses. `05_test_node.sh` runs the kernel tests, `06_test_tokenizer.sh` the tokenizer tests and `08_test_model.sh` the GGUF reader and model tests; `.github/workflows/test.yml` runs all three on every push (`08_test_model.sh` includes the WebAssembly engine), plus the reference pipeline on the synthetic tiny model. The real-model reference run is done by hand.
+Every comparison uses a reference with the same weights, so quantisation error is never counted against the engine. Gates are checked on every output element, never on a sample, and each gate states which kind of tolerance it uses. `05_test_node.sh` runs the kernel tests, `06_test_tokenizer.sh` the tokenizer tests, `08_test_model.sh` the GGUF reader and model tests (native and WebAssembly) and `10_test_app.sh` the browser app; `.github/workflows/test.yml` runs all four on every push, plus the reference pipeline on the synthetic tiny model. The real-model reference run is done by hand.
 
 ## Tolerance types
 
@@ -80,6 +80,17 @@ Each fixture runs natively and as WebAssembly (`build/tokenizer.wasm`, `tests/no
 Measured on the tiny Q8_0 model: stages within 3.4e-7, sub-layers within 1.2e-7 apart from the one row with an fp16 scale flip (3e-4), embedding exact; greedy 64 / 64 and teacher-forced top-1 on every row of every prompt and variant; KL at most 2.4e-5.
 
 Measured on Qwen3-0.6B Q8_0 (JioPC, x86 policy): GGUF reader identical to the inventory for both files; layer-local stages within 4.2e-6 on all six prompts, sub-layer medians 3e-7, embedding exact. Whole model: KL 7.6e-4 to 2.2e-2 against the reference's 5.8e-4 to 1.3e-2 on the same prompts (ratio 0.7 to 2.2, so the largest is at 0.72 of its bound), median relative L2 2.0e-2 to 2.7e-2 against the reference's 1.9e-2 to 2.7e-2; teacher-forced top-1 on every row except five disagreements within their rows' rounding noise; greedy equal to llama.cpp's full output on five prompts, and on `raw_story` a divergence at token 8 where llama.cpp's top two are 0.039 apart; single-token prefill bit-identical to batched; the fp16 KV cache within the same bounds.
+
+## App tests (`10_test_app.sh`)
+
+[app.md](app.md) describes the app.
+
+| Test | Reference | Gate |
+| --- | --- | --- |
+| SHA-256 | Node's crypto | Identical on 15 sizes around every padding case, fed whole and in odd chunks |
+| Chat template | The model's own Jinja template (llama.cpp's `Qwen-Qwen3-0.6B.jinja`, rendered by jinja2) | Identical text on chats with and without a system message, earlier reasoned turns, non-Latin text, thinking on and off; control tokens are separate parts, so typed `<|im_start|>` stays text |
+| Sampling | - | Greedy and top-k 1 equal argmax; draws follow the tempered probabilities (within 2 %); top-p keeps the smallest nucleus |
+| The app in headless Chrome | The tiny model | The engine starts (SIMD128); a download cut off after a third resumes with a Range request and is verified by SHA-256; the model loads from the browser's storage; two greedy turns complete, the second reusing the KV cache; the model is still stored after a reload and can be deleted; a picked file loads and chats; no page or console errors |
 
 ## Engine gates (later phases)
 

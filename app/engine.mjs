@@ -144,7 +144,21 @@ export class Engine {
     const rc = x.bpl_tok_init(tm, tb, src, tp);
     if (rc) throw new EngineError(`tokenizer init failed (status ${rc})`);
     this.tok = this.dv.getUint32(tp, true);
+    this.decBuf = { st: this.alloc(8, 4), bp: this.alloc(4, 4), lp: this.alloc(4, 4), out: this.alloc(4096, 8) };
     this.ioMark = this.mark();
+  }
+
+  // The id of an added token (such as <|im_end|>) with exactly this text, or -1.
+  tokenId(text) {
+    const m0 = this.mark();
+    try { const b = enc.encode(text); return this.x.bpl_tok_find_added(this.tok, this.put(b), b.length); } finally { this.release(m0); }
+  }
+
+  // Encode chat-template parts: control tokens with special parsing, text without it (see app/chat.mjs).
+  encodeParts(parts) {
+    const ids = [];
+    for (const p of parts) ids.push(...this.encode(p.text, p.special));
+    return ids;
   }
 
   encode(text, parseSpecial = true) {
@@ -161,8 +175,9 @@ export class Engine {
 
   // Streaming decoder: push(id) returns the text completed by that token (UTF-8 split across tokens is
   // held until it completes); finish() returns what is left.
+  // One decoder at a time: a new one resets the shared state.
   decoder() {
-    const x = this.x, st = this.alloc(8, 4), bp = this.alloc(4, 4), lp = this.alloc(4, 4), out = this.alloc(4096, 8);
+    const x = this.x, { st, bp, lp, out } = this.decBuf;
     this.u8.fill(0, st, st + 8);
     const self = this;
     return {

@@ -31,7 +31,7 @@ REF_BUILD="$BPL_BUILD/reference"
 [[ -x "$BPL_VENV/bin/python" ]] || python3 -m venv "$BPL_VENV"
 PY="$BPL_VENV/bin/python"
 PIP_SPECS="$(cfg '" ".join((k + v if v[0] in "<>=!" else k + "==" + v) for k, v in c["python"].items())')"
-if "$PY" -c "import numpy, yaml, tqdm, requests, tokenizers; assert tokenizers.__version__ == '$(cfg 'c["python"]["tokenizers"]')'" 2>/dev/null; then
+if "$PY" -c "import numpy, yaml, tqdm, requests, tokenizers, jinja2; assert tokenizers.__version__ == '$(cfg 'c["python"]["tokenizers"]')'" 2>/dev/null; then
   echo "[02_build_reference] Python packages already installed."
 else
   echo "[02_build_reference] Installing Python packages: $PIP_SPECS"
