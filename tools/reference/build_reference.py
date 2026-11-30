@@ -10,7 +10,7 @@ For each model, into reference/<id>/:
   deq/<prompt>.npy          float64 forward pass on dequantized weights, f32 logits for every row
   deq/<prompt>_q8emu.npy    the same with llama.cpp's activation quantisation emulated
   deq/<prompt>.json         how far llama.cpp is from both (whole model, reported)
-  layers/<prompt>.layers.bin  llama.cpp's residual stream after every sub-layer (bpl_reference layers)
+  layers/<prompt>.layers.bin  llama.cpp's output of every sub-layer and the residual after it (bpl_reference layers)
   layers/<prompt>.json      layer-local comparison (the strict cross-check, gated)
   summary.json              versions, machine, quantiser policy, prompts, generated text, all metrics
   steps/<step>.json         one manifest per step (see below)

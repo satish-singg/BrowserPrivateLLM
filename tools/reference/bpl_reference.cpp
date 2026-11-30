@@ -26,10 +26,14 @@
 // backend's from_float for Q8_0, then Q8_1, then (if K % 256 == 0) Q8_K, each as ggml's raw blocks.
 //
 // layers: prefill each prompt once (all positions, f32 KV cache) and write DIR/<name>.layers.bin with
-// the f32 tensors llama.cpp computed: for every layer ffn_inp-<i> (residual after attention) and
-// l_out-<i> (residual after the FFN), then result_norm. (The layer-0 input is the token embedding row,
-// an exact dequantisation.) Format: "BPLL" u32 version=1, u32 n_tokens, n_embd, n_layer,
-// i32 tokens[n_tokens], then (1 + 2 * n_layer) tensors of n_tokens x n_embd f32 (token-major).
+// the f32 tensors llama.cpp computed. For every layer i: attn_out-<i> (the attention output projection,
+// the mul_mat node whose weight is blk.<i>.attn_output.weight), ffn_inp-<i> (residual after attention),
+// ffn_out-<i> (the FFN output) and l_out-<i> (residual after the FFN); then result_norm. Each sub-layer's
+// own output is recorded so that it can be compared directly: recovering it as a difference of two
+// residuals would lose its low bits wherever the residual holds large values. (The layer-0 input is the
+// token embedding row, an exact dequantisation.) Format: "BPLL" u32 version=2, u32 n_tokens, n_embd,
+// n_layer, i32 tokens[n_tokens], then (1 + 4 * n_layer) tensors of n_tokens x n_embd f32 (token-major),
+// in the order above.
 //
 // quantize: llama_model_quantize with the named file type (used to make the tiny k-quant test model).
 //
@@ -279,14 +283,23 @@ int main(int argc, char ** argv) {
             cp.cb_eval_user_data = &cap;
             cp.cb_eval = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
                 const char * name = ggml_get_name(t);
-                bool w = !strcmp(name, "result_norm") || !strncmp(name, "ffn_inp-", 8) || !strncmp(name, "l_out-", 6);
-                if (ask) return w;
-                if (!w) return true;
+                std::string key;
+                if (!strcmp(name, "result_norm") || !strncmp(name, "ffn_inp-", 8) || !strncmp(name, "ffn_out-", 8) || !strncmp(name, "l_out-", 6)) {
+                    key = name;
+                } else if (t->op == GGML_OP_MUL_MAT && t->src[0]) {
+                    int il = -1, used = 0;
+                    const char * w = ggml_get_name(t->src[0]);
+                    if (sscanf(w, "blk.%d.attn_output.weight%n", &il, &used) == 1 && used > 0 && w[used] == 0) key = "attn_out-" + std::to_string(il);
+                }
+                if (ask) return !key.empty();
+                if (key.empty()) return true;
                 auto * c = (Cap *) ud;
-                if (t->type != GGML_TYPE_F32 || t->ne[0] != c->n_embd || t->ne[1] != c->n_tok) die(std::string("unexpected shape or type for ") + name);
+                if (t->type != GGML_TYPE_F32 || t->ne[0] != c->n_embd || t->ne[1] != c->n_tok || !ggml_is_contiguous(t))
+                    die("unexpected shape, type or layout for " + key);
+                if (c->t.count(key)) die("llama.cpp produced " + key + " twice");
                 std::vector<float> v((size_t) c->n_embd * c->n_tok);
                 ggml_backend_tensor_get(t, v.data(), 0, v.size() * 4);
-                c->t[name] = std::move(v);
+                c->t[key] = std::move(v);
                 return true;
             };
             llama_context * ctx = llama_init_from_model(model, cp);
@@ -298,12 +311,13 @@ int main(int argc, char ** argv) {
             llama_batch_free(b);
             llama_free(ctx);
             std::vector<std::string> order;
-            for (int i = 0; i < n_layer; i++) { order.push_back("ffn_inp-" + std::to_string(i)); order.push_back("l_out-" + std::to_string(i)); }
+            for (int i = 0; i < n_layer; i++)
+                for (const char * k : {"attn_out-", "ffn_inp-", "ffn_out-", "l_out-"}) order.push_back(k + std::to_string(i));
             order.push_back("result_norm");
             const std::string what = l.name + ".layers.bin";
             FILE * f = fopen((dir + "/" + what).c_str(), "wb");
             if (!f) die("cannot write in " + dir);
-            uint32_t hdr[4] = {1, (uint32_t) prompt.size(), (uint32_t) n_embd, (uint32_t) n_layer};
+            uint32_t hdr[4] = {2, (uint32_t) prompt.size(), (uint32_t) n_embd, (uint32_t) n_layer};
             put(f, "BPLL", 4, what); put(f, hdr, 16, what); put(f, prompt.data(), 4 * prompt.size(), what);
             for (auto & nm : order) {
                 auto it = cap.t.find(nm);
