@@ -23,5 +23,8 @@
 #define BPL_E_VOCAB             (-18)  // tokenizer vocabulary or merges are malformed or inconsistent
 #define BPL_E_SCRATCH           (-19)  // the scratch memory given is too small
 #define BPL_E_OUT_FULL          (-20)  // the output buffer is too small
+#define BPL_E_GGUF              (-21)  // the GGUF file is malformed (see bpl_gguf_error for the reason)
+#define BPL_E_NEED_MORE         (-22)  // the GGUF header continues past the bytes given (*need says how many)
+#define BPL_E_UNSUPPORTED       (-23)  // the model needs an architecture, tensor type or feature not implemented
 
 #endif

@@ -3,7 +3,7 @@
 # the synthetic tiny models (Q8_0, and Q4_K_M made by llama.cpp's quantiser) including the layer-local
 # cross-check, then the Q8_0 parity test and the activation-quantisation emulation test against that ggml,
 # and the tokenizer (Unicode tables, lossy UTF-8, the committed Qwen3 fixture and the tiny model's
-# fixture, native and as WebAssembly).
+# fixture, native and as WebAssembly), and the GGUF reader and Qwen3 runtime on the tiny models.
 # The real-model reference run and the benchmarks need large downloads or quiet machines and are run
 # by hand (scripts/02_build_reference.sh, scripts/07_bench.sh).
 name: tests
@@ -35,3 +35,4 @@ jobs:
       - run: bash scripts/03_build_engine.sh && node tests/node/test_ggml_parity.mjs
       - run: .venv/bin/python tests/reference/test_act_emulation.py "$PWD"
       - run: bash scripts/06_test_tokenizer.sh
+      - run: bash scripts/08_test_model.sh

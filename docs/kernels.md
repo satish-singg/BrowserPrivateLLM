@@ -35,6 +35,9 @@ Kernel preconditions: K a positive multiple of 32 and at most 2^20, `r0 <= r1 <=
 | -18 | `BPL_E_VOCAB` | The tokenizer vocabulary or merges are malformed or inconsistent |
 | -19 | `BPL_E_SCRATCH` | The scratch memory given to the tokenizer is too small |
 | -20 | `BPL_E_OUT_FULL` | The tokenizer's output buffer is too small |
+| -21 | `BPL_E_GGUF` | The GGUF file is malformed; the reader names the reason |
+| -22 | `BPL_E_NEED_MORE` | The GGUF header continues past the bytes given; the reader says how many it needs |
+| -23 | `BPL_E_UNSUPPORTED` | The model needs an architecture, tensor type or feature the engine does not implement |
 
 ### Memory arena (`arena.h`)
 

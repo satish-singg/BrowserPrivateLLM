@@ -1,0 +1,285 @@
+// test_qwen3.c - the Qwen3 runtime against llama.cpp's reference data (reference/<model id>/).
+//   test_qwen3 check    MODEL.gguf      exit 0 if the runtime supports the model, else 3 and the reason
+//   test_qwen3 layers   MODEL.gguf LAYERS.bin BATCH.bin POLICY
+//       every sub-layer of the engine on llama.cpp's own input to it (layer-local), as
+//       tools/reference/qwen3_layers.py does for the float64 reference; exit 1 outside the bounds
+//   test_qwen3 generate MODEL.gguf REF.bin POLICY KV(f32|f16) PREFILL(batch|single) OUT.json
+//       teacher-forced logits on every row llama.cpp recorded, and free-running greedy decoding;
+//       metrics written to OUT.json (gates in tools/reference/check_qwen3_generate.py)
+// POLICY: ggml_ref | x86 | arm (from the reference run's summary.json).
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "../../engine/gguf/gguf.h"
+#include "../../engine/kernels/q8_0.h"
+#include "../../engine/kernels/status.h"
+#include "../../engine/runtime/qwen3.h"
+
+static double now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; }
+static void die(const char *a, const char *b) { fprintf(stderr, "%s%s\n", a, b ? b : ""); exit(2); }
+static void *amalloc(size_t n) { void *p = NULL; if (posix_memalign(&p, 64, n ? n : 64)) die("out of memory", 0); return p; }
+
+static unsigned char *slurp(const char *path, size_t *n) {
+    FILE *f = fopen(path, "rb");
+    if (!f) die("cannot open ", path);
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    unsigned char *b = malloc((size_t) sz);
+    if (!b || fread(b, 1, (size_t) sz, f) != (size_t) sz) die("cannot read ", path);
+    fclose(f); *n = (size_t) sz;
+    return b;
+}
+
+static int policy_of(const char *s) {
+    if (!strcmp(s, "ggml_ref")) return BPL_Q8_GGML_REF;
+    if (!strcmp(s, "x86")) return BPL_Q8_GGML_X86;
+    if (!strcmp(s, "arm")) return BPL_Q8_GGML_ARM;
+    die("unknown policy ", s); return 0;
+}
+
+// Load a model: GGUF header read incrementally, then every weight streamed through the staging buffer.
+static bpl_qwen3 *load(const char *path, bpl_qwen3_opts *o) {
+    FILE *f = fopen(path, "rb");
+    if (!f) die("cannot open ", path);
+    fseek(f, 0, SEEK_END); uint64_t size = (uint64_t) ftell(f); fseek(f, 0, SEEK_SET);
+    uint64_t have = size < (1u << 20) ? size : (1u << 20), need = 0, mb;
+    uint8_t *h = malloc(have);
+    if (fread(h, 1, have, f) != have) die("cannot read ", path);
+    void *gm = amalloc(mb = bpl_gguf_mem_bytes(h, have));
+    static bpl_gguf g;
+    int rc;
+    while ((rc = bpl_gguf_parse(&g, h, have, size, gm, mb, &need)) == BPL_E_NEED_MORE) {
+        h = realloc(h, need);
+        if (fread(h + have, 1, need - have, f) != need - have) die("cannot read ", path);
+        have = need;
+    }
+    if (rc) die("GGUF: ", bpl_gguf_error(&g));
+    uint64_t bytes; const char *why = 0;
+    if ((rc = bpl_qwen3_plan(&g, o, &bytes, &why))) die("model: ", why);
+    uint8_t *mem = amalloc(bytes);
+    bpl_arena_set(mem, bytes);
+    bpl_qwen3 *m;
+    if ((rc = bpl_qwen3_create(mem, bytes, &g, o, &m, &why))) die("model: ", why);
+    double t0 = now();
+    uint32_t sb; uint8_t *stage = bpl_qwen3_stage(m, &sb);
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < bpl_qwen3_n_weights(m); i++) {
+        uint64_t off, nb; const char *name;
+        bpl_qwen3_weight(m, i, &off, &nb, &name);
+        fseek(f, (long) off, SEEK_SET);
+        for (uint64_t done = 0; done < nb;) {
+            uint32_t k = nb - done < sb - 7 ? (uint32_t) (nb - done) : sb - 7;   // odd chunk sizes exercise carried blocks
+            if (fread(stage, 1, k, f) != k) die("short read in ", name);
+            if ((rc = bpl_qwen3_ingest(m, i, k))) { fprintf(stderr, "ingest %s failed (%d)\n", name, rc); exit(1); }
+            done += k;
+        }
+        total += nb;
+    }
+    fclose(f);
+    if (!bpl_qwen3_ready(m)) die("model not ready after ingesting every weight", 0);
+    const bpl_qwen3_hparams *hp = bpl_qwen3_hp(m);
+    fprintf(stderr, "loaded %s: %u layers, width %u, %u/%u heads of %u, FF %u, vocabulary %u, %s head; %.0f MiB of weights in %.1f s\n",
+            path, hp->n_layer, hp->n_embd, hp->n_head, hp->n_head_kv, hp->head_dim, hp->n_ff, hp->n_vocab, hp->tied ? "tied" : "separate",
+            total / 1048576.0, now() - t0);
+    return m;
+}
+
+typedef struct { int32_t n_vocab, n_prompt, n_gen, n_full, topk, flags; int32_t *prompt, *gen, *top_ids; float *top_val, *full; int rows, full_rows; } bplr;
+
+static bplr read_bplr(const char *path) {
+    size_t n; unsigned char *b = slurp(path, &n);
+    bplr r; uint32_t h[7];
+    if (n < 32 || memcmp(b, "BPLR", 4)) die("not a BPLR file: ", path);
+    memcpy(h, b + 4, 28);
+    if (h[0] != 1) die("unsupported BPLR version: ", path);
+    r.n_vocab = (int) h[1]; r.n_prompt = (int) h[2]; r.n_gen = (int) h[3]; r.n_full = (int) h[4]; r.topk = (int) h[5]; r.flags = (int) h[6];
+    size_t o = 32;
+    r.prompt = (int32_t *) (b + o); o += 4 * (size_t) r.n_prompt;
+    r.gen = (int32_t *) (b + o); o += 4 * (size_t) r.n_gen;
+    r.rows = r.n_prompt + r.n_gen - 1;
+    r.top_ids = malloc(4 * (size_t) r.rows * r.topk); r.top_val = malloc(4 * (size_t) r.rows * r.topk);
+    for (int i = 0; i < r.rows; i++) {
+        memcpy(r.top_ids + (size_t) i * r.topk, b + o, 4 * (size_t) r.topk); o += 4 * (size_t) r.topk;
+        memcpy(r.top_val + (size_t) i * r.topk, b + o, 4 * (size_t) r.topk); o += 4 * (size_t) r.topk;
+    }
+    r.full_rows = r.rows < r.n_prompt - 1 + r.n_full ? r.rows : r.n_prompt - 1 + r.n_full;
+    r.full = (float *) (b + o); o += 4 * (size_t) r.full_rows * r.n_vocab;
+    if (o != n) die("unexpected BPLR size: ", path);
+    return r;
+}
+
+static double rel_row(const float *a, const float *b, size_t n) {
+    double num = 0, den = 0;
+    for (size_t i = 0; i < n; i++) { double d = (double) a[i] - b[i]; num += d * d; den += (double) b[i] * b[i]; }
+    return sqrt(num) / (den > 1e-60 ? sqrt(den) : 1e-30);
+}
+
+static int cmp_d(const void *a, const void *b) { double x = *(const double *) a, y = *(const double *) b; return (x > y) - (x < y); }
+
+typedef struct { const char *name; double max, median; int worst; int stage; } sub;
+
+static sub compare(const char *name, int stage, const float *ours, const float *theirs, int n, size_t width) {
+    double *e = malloc(sizeof(double) * (size_t) n);
+    sub s = {name, 0, 0, 0, stage};
+    for (int r = 0; r < n; r++) {
+        e[r] = rel_row(ours + (size_t) r * width, theirs + (size_t) r * width, width);
+        if (!(e[r] <= s.max)) { s.max = e[r]; s.worst = r; }
+    }
+    qsort(e, (size_t) n, sizeof(double), cmp_d);
+    s.median = n % 2 ? e[n / 2] : 0.5 * (e[n / 2 - 1] + e[n / 2]);
+    free(e);
+    return s;
+}
+
+static int run_layers(const char *model, const char *layers, const char *batch, const char *pol) {
+    size_t nb; unsigned char *b = slurp(layers, &nb);
+    uint32_t h[6];
+    if (nb < 28 || memcmp(b, "BPLL", 4)) die("not a layers file: ", layers);
+    memcpy(h, b + 4, 24);
+    if (h[0] != 3) die("layers format must be version 3: ", layers);
+    const int n = (int) h[1]; const uint32_t D = h[2], L = h[3], NQ = h[4], NFF = h[5];
+    const int32_t *tokens = (const int32_t *) (b + 28);
+    size_t o = 28 + 4 * (size_t) n;
+    float **kqv = malloc(sizeof(float *) * L), **aout = malloc(sizeof(float *) * L), **finp = malloc(sizeof(float *) * L),
+          **swi = malloc(sizeof(float *) * L), **fout = malloc(sizeof(float *) * L), **lout = malloc(sizeof(float *) * L);
+    for (uint32_t i = 0; i < L; i++) {
+        float **dst[6] = {kqv, aout, finp, swi, fout, lout};
+        uint32_t wd[6] = {NQ, D, D, NFF, D, D};
+        for (int k = 0; k < 6; k++) { dst[k][i] = (float *) (b + o); o += 4 * (size_t) n * wd[k]; }
+    }
+    const float *rnorm = (const float *) (b + o); o += 4 * (size_t) n * D;
+    if (o != nb) die("unexpected layers file size: ", layers);
+    bplr ref = read_bplr(batch);
+    if (ref.n_prompt != n || memcmp(ref.prompt, tokens, 4 * (size_t) n)) die("the layers and batch files used different prompts", 0);
+
+    bpl_qwen3_opts opt = {(uint32_t) n, (uint32_t) n, 0, (uint32_t) policy_of(pol)};
+    bpl_qwen3 *m = load(model, &opt);
+    const bpl_qwen3_hparams *hp = bpl_qwen3_hp(m);
+    if (hp->n_embd != D || hp->n_layer != L || hp->n_head * hp->head_dim != NQ || hp->n_ff != NFF) die("the layers file does not match the model", 0);
+    float *emb = malloc(4 * (size_t) n * D), *core = malloc(4 * (size_t) n * (NQ > NFF ? NQ : NFF)), *out = malloc(4 * (size_t) n * D);
+    float *logits = malloc(4 * (size_t) n * hp->n_vocab);
+    sub *subs = malloc(sizeof(sub) * (6 * L + 3));
+    int ns = 0, rc;
+    char (*names)[32] = malloc(32 * (6 * (size_t) L + 3));
+    double t0 = now();
+    if ((rc = bpl_qwen3_embed(m, tokens, (uint32_t) n, emb))) die("embed failed", 0);
+    // the embedding is exact: our rows plus llama.cpp's attention output give llama.cpp's ffn_inp-0 bit for bit
+    int emb_exact = 1;
+    for (size_t i = 0; i < (size_t) n * D; i++) if (emb[i] + aout[0][i] != finp[0][i]) { emb_exact = 0; break; }
+    for (uint32_t il = 0; il < L; il++) {
+        const float *xin = il == 0 ? emb : lout[il - 1];
+        if ((rc = bpl_qwen3_attention(m, il, xin, (uint32_t) n, 0, core, out))) die("attention failed", 0);
+        snprintf(names[ns], 32, "attention-%u", il); subs[ns] = compare(names[ns], 0, out, aout[il], n, D); ns++;
+        snprintf(names[ns], 32, "attention-core-%u", il); subs[ns] = compare(names[ns], 1, core, kqv[il], n, NQ); ns++;
+        if ((rc = bpl_qwen3_project(m, il, 0, kqv[il], (uint32_t) n, out))) die("projection failed", 0);
+        snprintf(names[ns], 32, "attention-proj-%u", il); subs[ns] = compare(names[ns], 1, out, aout[il], n, D); ns++;
+        if ((rc = bpl_qwen3_ffn(m, il, finp[il], (uint32_t) n, core, out))) die("ffn failed", 0);
+        snprintf(names[ns], 32, "ffn-%u", il); subs[ns] = compare(names[ns], 0, out, fout[il], n, D); ns++;
+        snprintf(names[ns], 32, "ffn-core-%u", il); subs[ns] = compare(names[ns], 1, core, swi[il], n, NFF); ns++;
+        if ((rc = bpl_qwen3_project(m, il, 1, swi[il], (uint32_t) n, out))) die("projection failed", 0);
+        snprintf(names[ns], 32, "ffn-proj-%u", il); subs[ns] = compare(names[ns], 1, out, fout[il], n, D); ns++;
+    }
+    if ((rc = bpl_qwen3_final_norm(m, lout[L - 1], (uint32_t) n, out))) die("final norm failed", 0);
+    subs[ns++] = compare("final_norm", 1, out, rnorm, n, D);
+    if ((rc = bpl_qwen3_lm_head(m, rnorm, (uint32_t) n, logits))) die("LM head failed", 0);
+    subs[ns++] = compare("lm_head", 1, logits, ref.full, n, hp->n_vocab);
+    sub ws = {0}, wt = {0};
+    double medmax = 0; const char *medname = "";
+    for (int i = 0; i < ns; i++) {
+        if (subs[i].stage) { if (subs[i].max >= wt.max) wt = subs[i]; }
+        else {
+            if (subs[i].max >= ws.max) ws = subs[i];
+            if (subs[i].median > medmax) { medmax = subs[i].median; medname = subs[i].name; }
+        }
+    }
+    int fail = !emb_exact || wt.max > 1e-4 || ws.max > 1e-2 || (n >= 8 && medmax > 1e-4);
+    printf("engine layer-local: %d rows; sub-layers max %.2e (%s row %d), largest median %.1e (%s); stages max %.2e (%s row %d); embedding %s; %.1f s%s\n",
+           n, ws.max, ws.name, ws.worst, medmax, medname, wt.max, wt.name, wt.worst, emb_exact ? "exact" : "NOT EXACT", now() - t0,
+           fail ? " - FAILED" : "");
+    return fail;
+}
+
+static double kl_row(const float *p_logits, const float *q_logits, int n) {   // KL(P || Q), softmax at T = 1
+    double mp = -INFINITY, mq = -INFINITY, sp = 0, sq = 0, kl = 0;
+    for (int i = 0; i < n; i++) { if (p_logits[i] > mp) mp = p_logits[i]; if (q_logits[i] > mq) mq = q_logits[i]; }
+    for (int i = 0; i < n; i++) { sp += exp((double) p_logits[i] - mp); sq += exp((double) q_logits[i] - mq); }
+    double lsp = log(sp), lsq = log(sq);
+    for (int i = 0; i < n; i++) {
+        double lp = (double) p_logits[i] - mp - lsp, lq = (double) q_logits[i] - mq - lsq;
+        kl += exp(lp) * (lp - lq);
+    }
+    return kl;
+}
+
+static int run_generate(const char *model, const char *refp, const char *pol, const char *kv, const char *prefill, const char *outp) {
+    bplr r = read_bplr(refp);
+    const int single = !strcmp(prefill, "single");
+    bpl_qwen3_opts opt = {(uint32_t) (r.n_prompt + r.n_gen + 8), single ? 1u : 64u, (uint32_t) !strcmp(kv, "f16"), (uint32_t) policy_of(pol)};
+    bpl_qwen3 *m = load(model, &opt);
+    const int V = (int) bpl_qwen3_hp(m)->n_vocab;
+    if (V != r.n_vocab) die("vocabulary size differs from the reference", 0);
+    // teacher forcing: prompt + llama.cpp's generated tokens, logits on every row
+    int32_t *seq = malloc(4 * (size_t) (r.rows + 1));
+    memcpy(seq, r.prompt, 4 * (size_t) r.n_prompt);
+    memcpy(seq + r.n_prompt, r.gen, 4 * (size_t) (r.n_gen > 0 ? r.n_gen - 1 : 0));
+    float *lg = malloc(4 * (size_t) r.rows * V);
+    double t0 = now();
+    if (bpl_qwen3_eval(m, seq, (uint32_t) r.rows, 0, lg, 1)) die("eval failed", 0);
+    double t_tf = now() - t0;
+    FILE *o = fopen(outp, "w");
+    fprintf(o, "{\"rows\": %d, \"n_prompt\": %d, \"n_gen\": %d, \"full_rows\": %d, \"teacher_forced\": [", r.rows, r.n_prompt, r.n_gen, r.full_rows);
+    for (int i = 0; i < r.rows; i++) {
+        const float *ours = lg + (size_t) i * V;
+        int top = bpl_argmax(ours, (uint32_t) V);
+        int lt = r.top_ids[(size_t) i * r.topk];
+        double margin = r.topk > 1 ? (double) r.top_val[(size_t) i * r.topk] - r.top_val[(size_t) i * r.topk + 1] : 1e9;
+        fprintf(o, "%s{\"top1_ours\": %d, \"top1_llama\": %d, \"llama_margin\": %.6g", i ? ", " : "", top, lt, margin);
+        if (i < r.full_rows) {
+            const float *th = r.full + (size_t) i * V;
+            fprintf(o, ", \"rel_l2\": %.6g, \"kl\": %.6g", rel_row(ours, th, (size_t) V), kl_row(th, ours, V));
+        }
+        fprintf(o, "}");
+    }
+    // free-running greedy decoding from the prompt (fresh cache: positions restart at 0)
+    t0 = now();
+    if (bpl_qwen3_eval(m, r.prompt, (uint32_t) r.n_prompt, 0, lg, 0)) die("eval failed", 0);
+    int32_t *gen = malloc(4 * (size_t) (r.n_gen + 1));
+    int agree = 0, diverged = 0;
+    for (int i = 0; i < r.n_gen; i++) {
+        gen[i] = bpl_argmax(lg, (uint32_t) V);
+        if (!diverged && gen[i] == r.gen[i]) agree++; else diverged = 1;
+        if (i + 1 < r.n_gen && bpl_qwen3_eval(m, &gen[i], 1, (uint32_t) (r.n_prompt + i), lg, 0)) die("eval failed", 0);
+    }
+    double t_gen = now() - t0;
+    fprintf(o, "], \"greedy_agree_prefix\": %d, \"greedy\": [", agree);
+    for (int i = 0; i < r.n_gen; i++) fprintf(o, "%s%d", i ? ", " : "", gen[i]);
+    fprintf(o, "], \"llama_gen\": [");
+    for (int i = 0; i < r.n_gen; i++) fprintf(o, "%s%d", i ? ", " : "", r.gen[i]);
+    fprintf(o, "], \"seconds_teacher_forced\": %.2f, \"seconds_greedy\": %.2f}\n", t_tf, t_gen);
+    fclose(o);
+    fprintf(stderr, "%s: %d rows teacher-forced in %.1f s; greedy %d/%d tokens in %.1f s\n", refp, r.rows, t_tf, agree, r.n_gen, t_gen);
+    return 0;
+}
+
+// Whether the runtime supports this model: exit 0, or 3 with the reason on stdout.
+static int run_check(const char *path) {
+    size_t n; unsigned char *h = slurp(path, &n);
+    uint64_t mb = bpl_gguf_mem_bytes(h, n), need, bytes;
+    void *gm = amalloc(mb);
+    static bpl_gguf g;
+    if (bpl_gguf_parse(&g, h, n, n, gm, mb, &need)) { printf("%s\n", bpl_gguf_error(&g)); return 3; }
+    bpl_qwen3_opts o = {64, 8, 0, 0};
+    const char *why = 0;
+    if (bpl_qwen3_plan(&g, &o, &bytes, &why)) { printf("%s\n", why); return 3; }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "check")) return run_check(argv[2]);
+    if (argc == 6 && !strcmp(argv[1], "layers")) return run_layers(argv[2], argv[3], argv[4], argv[5]);
+    if (argc == 8 && !strcmp(argv[1], "generate")) return run_generate(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
+    fprintf(stderr, "usage: test_qwen3 layers MODEL LAYERS.bin BATCH.bin POLICY | generate MODEL REF.bin POLICY f32|f16 batch|single OUT.json\n");
+    return 2;
+}

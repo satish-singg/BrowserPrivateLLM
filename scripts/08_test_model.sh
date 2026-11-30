@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# 08_test_model.sh - tests the native engine (GGUF reader and Qwen3 runtime) against the reference data of
+# every model that scripts/02_build_reference.sh has produced: the tiny models always, and Qwen3-0.6B when
+# it has been fetched and its reference run is done.
+#   * GGUF reader: every key, array and tensor identical to inventory.json; the tiny files also fuzzed
+#     (every header prefix and truncation, 20,000 corrupted headers) with undefined-behaviour traps on;
+#   * layer-local: every engine sub-layer on llama.cpp's own input, per prompt (the strict check);
+#   * whole model: teacher-forced logits on every recorded row and free-running greedy decoding, per
+#     prompt, plus single-token prefill and the fp16 KV cache on the first prompt.
+# Models the runtime does not support yet are reported and skipped (Q4_K_M is phase 5).
+# Resumable: a step whose binary and inputs are unchanged is not run again (its saved result is shown).
+#   bash scripts/08_test_model.sh
+#   bash scripts/08_test_model.sh --models qwen3-0.6b-q8_0
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+bpl_log_start 08_test_model
+ONLY=""
+while (($#)); do
+  case "$1" in
+    --models) ONLY="$2"; shift 2 ;;
+    *) echo "[08_test_model] unknown argument $1"; exit 1 ;;
+  esac
+done
+ZIG="$(bpl_zig)"
+ZIG_EXE="$($ZIG env | sed -n 's/.*\.zig_exe = "\(.*\)",/\1/p')"
+PY="$BPL_VENV/bin/python"
+LLAMA_SHA="$(python3 -c "import json; print(json.load(open('$BPL_ROOT/config/models.json'))['llama_cpp']['commit'])")"
+LLAMA_DIR="$BPL_TOOLS/llama.cpp-${LLAMA_SHA:0:12}"
+if [[ ! -x "$PY" ]] || ! "$PY" -c "import numpy" 2>/dev/null || [[ ! -f "$LLAMA_DIR/.bpl_complete" ]]; then
+  echo "[08_test_model] needs the Python packages, llama.cpp and the reference data from: bash $BPL_ROOT/scripts/02_build_reference.sh"
+  exit 1
+fi
+OUT="$BPL_BUILD/model"; mkdir -p "$OUT/results"
+E="$BPL_ROOT/engine"
+
+# build NAME "FLAGS" SOURCES...: rebuild when the sources, the flags or the compiler change
+build() {
+  local name="$1" flags="$2"; shift 2
+  local stamp; stamp="$(cat "$@" "$E"/kernels/*.h "$E"/gguf/*.h "$E"/runtime/*.h | bpl_sha256 | cut -c1-16)-$($ZIG version)-$(bpl_sha256 "$ZIG_EXE" | cut -c1-16)-$(echo "$flags" | bpl_sha256 | cut -c1-8)"
+  if [[ -x "$OUT/$name" && "$(cat "$OUT/$name.stamp" 2>/dev/null)" == "$stamp" ]]; then echo "[08_test_model] up to date: $name"; return; fi
+  # shellcheck disable=SC2086
+  $ZIG cc $flags "$@" -lm -o "$OUT/$name"
+  echo "$stamp" > "$OUT/$name.stamp"
+  echo "[08_test_model] built: $name"
+}
+COMMON="-std=c11 -Wall -Wextra -Werror -ffp-contract=off -D_POSIX_C_SOURCE=200809L"
+build test_gguf "-O1 -g $COMMON -fsanitize=undefined -fsanitize-trap=undefined" "$BPL_ROOT/tests/native/test_gguf.c" "$E/gguf/gguf.c"
+build test_qwen3 "-O3 -march=native $COMMON" "$BPL_ROOT/tests/native/test_qwen3.c" "$E/runtime/qwen3.c" "$E/gguf/gguf.c" "$E/kernels/q8_0.c"
+
+FAILED=0
+# step ID TITLE INPUT_FILES... -- COMMAND...: run COMMAND (its last output line is the result) unless the
+# binaries and the inputs are unchanged since it last passed
+step() {
+  local id="$1" title="$2"; shift 2
+  local inputs=() x
+  while [[ "$1" != "--" ]]; do inputs+=("$1"); shift; done; shift
+  local key; key="$( { cat "$OUT/test_gguf.stamp" "$OUT/test_qwen3.stamp"; echo "$*"; for x in "${inputs[@]}"; do bpl_sha256 "$x"; done; } | bpl_sha256)"
+  local res="$OUT/results/$id"
+  mkdir -p "$(dirname "$res")"
+  if [[ -f "$res.ok" && "$(cat "$res.key" 2>/dev/null)" == "$key" ]]; then
+    echo "  $title (done before): $(cat "$res.ok")"; return
+  fi
+  rm -f "$res.ok"
+  if "$@" > "$res.out" 2> "$res.err"; then
+    tail -1 "$res.out" > "$res.ok"; echo "$key" > "$res.key"
+    echo "  $title: $(cat "$res.ok")"
+  else
+    echo "  $title: FAILED"; tail -5 "$res.out"; tail -5 "$res.err"; FAILED=$((FAILED + 1))
+  fi
+}
+
+# the models: the tiny ones from reference/, then every enabled chat model from config/models.json
+MODELS=()
+while IFS='|' read -r mid gguf; do MODELS+=("$mid|$gguf"); done < <(python3 - "$BPL_ROOT" "$ONLY" <<'EOF'
+import json, os, sys
+root, only = sys.argv[1], [x for x in sys.argv[2].split(",") if x]
+out = [(t, os.path.join(root, "reference", t, t + ".gguf")) for t in ("tiny-qwen3", "tiny-qwen3-k")]
+for m in json.load(open(os.path.join(root, "config/models.json")))["models"]:
+    if m.get("enabled") and m.get("role") == "chat":
+        out.append((m["id"], os.path.join(root, "models", m["id"], m["files"][0]["path"])))
+for mid, path in out:
+    if not only or mid in only:
+        print(f"{mid}|{path}")
+EOF
+)
+
+for entry in "${MODELS[@]}"; do
+  IFS='|' read -r mid gguf <<< "$entry"
+  ref="$BPL_ROOT/reference/$mid"
+  if [[ ! -f "$gguf" || ! -f "$ref/summary.json" ]]; then
+    echo "[08_test_model] $mid: model file or reference data not present; skipped"; continue
+  fi
+  echo "[08_test_model] $mid"
+  policy="$(python3 -c "import json; print(json.load(open('$ref/summary.json'))['q8_0_activation_policy'])")"
+  step "$mid/gguf" "GGUF reader vs inventory" "$gguf" "$ref/inventory.json" -- \
+    bash -c "'$OUT/test_gguf' dump '$gguf' '$OUT/results/$mid/gguf.tsv' && '$PY' '$BPL_ROOT/tools/reference/check_gguf_reader.py' '$LLAMA_DIR' '$OUT/results/$mid/gguf.tsv' '$ref/inventory.json'"
+  if [[ "$mid" == tiny-* ]]; then
+    step "$mid/fuzz" "GGUF reader fuzz" "$gguf" -- "$OUT/test_gguf" fuzz "$gguf"
+  fi
+  if ! reason="$("$OUT/test_qwen3" check "$gguf")"; then
+    echo "  runtime: not supported yet ($reason); skipped"; continue
+  fi
+  names=(); while IFS=$'\t' read -r name _; do names+=("$name"); done < "$ref/prompts.tsv"
+  for p in "${names[@]}"; do
+    step "$mid/layers_$p" "layer-local $p" "$gguf" "$ref/layers/$p.layers.bin" "$ref/batch/$p.bin" -- \
+      "$OUT/test_qwen3" layers "$gguf" "$ref/layers/$p.layers.bin" "$ref/batch/$p.bin" "$policy"
+  done
+  run_gen() {   # VARIANT_DIR PROMPT KV PREFILL LABEL
+    local j="$OUT/results/$mid/gen_$1_$2.json"
+    step "$mid/gen_$1_$2" "$5" "$gguf" "$ref/$1/$2.bin" -- \
+      bash -c "'$OUT/test_qwen3' generate '$gguf' '$ref/$1/$2.bin' '$policy' $3 $4 '$j' && '$PY' '$BPL_ROOT/tools/reference/check_qwen3_generate.py' '$j'"
+  }
+  for p in "${names[@]}"; do run_gen batch "$p" f32 batch "whole model $p"; done
+  [[ -f "$ref/single/${names[0]}.bin" ]] && run_gen single "${names[0]}" f32 single "single-token prefill ${names[0]}"
+  [[ -f "$ref/kv_f16/${names[0]}.bin" ]] && run_gen kv_f16 "${names[0]}" f16 batch "fp16 KV cache ${names[0]}"
+done
+
+if (( FAILED )); then echo "[08_test_model] $FAILED step(s) FAILED"; exit 1; fi
+echo "[08_test_model] All model tests passed."

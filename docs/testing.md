@@ -1,6 +1,6 @@
 # Testing
 
-Every comparison uses a reference with the same weights, so quantisation error is never counted against the engine. Gates are checked on every output element, never on a sample, and each gate states which kind of tolerance it uses. `05_test_node.sh` runs the kernel tests and `06_test_tokenizer.sh` the tokenizer tests; `.github/workflows/test.yml` runs both on every push, plus the reference pipeline on the synthetic tiny model. The real-model reference run is done by hand.
+Every comparison uses a reference with the same weights, so quantisation error is never counted against the engine. Gates are checked on every output element, never on a sample, and each gate states which kind of tolerance it uses. `05_test_node.sh` runs the kernel tests, `06_test_tokenizer.sh` the tokenizer tests and `08_test_model.sh` the GGUF reader and model tests; `.github/workflows/test.yml` runs all three on every push, plus the reference pipeline on the synthetic tiny model. The real-model reference run is done by hand.
 
 ## Tolerance types
 
@@ -59,21 +59,27 @@ Each fixture runs natively and as WebAssembly (`build/tokenizer.wasm`, `tests/no
 | Tiny model | `reference/tokenizer/tiny-qwen3/fixture.jsonl` | The same gates on the tiny model's own vocabulary |
 | **Fetched models (phase 3 gate)** | `reference/tokenizer/<tokenizer id>/fixture.jsonl` | The same gates on each fetched chat model's own GGUF vocabulary (Qwen3-0.6B Q8_0 and Q4_K_M) |
 
+## Engine tests (`08_test_model.sh`)
+
+[runtime.md](runtime.md) describes the GGUF reader and the Qwen3 runtime. Each model with reference data is tested; models the runtime does not support yet are reported and skipped.
+
+| Test | Reference | Gate |
+| --- | --- | --- |
+| GGUF reader | `inventory.json` (gguf-py) | Every key's type and value, every array's length and content hash, every tensor's type, shape, absolute offset and size identical; the header read incrementally from 4 KiB as the reader asks for more |
+| GGUF reader fuzz (tiny models) | - | Every header prefix gives "need more" until the header is complete; every truncated file is refused unless all tensors still fit; 20,000 random corruptions of the header are parsed or refused, never anything else; built with undefined-behaviour traps |
+| Layer-local | `layers/*.layers.bin` | Every engine sub-layer on llama.cpp's own input, as the float64 cross-check does: every stage (attention and FFN cores, both projections on llama.cpp's projection input, final norm, LM head) within 1e-4 per row; whole sub-layers within 0.01 per row and, with at least 8 rows, a median within 1e-4; the embedding bit-exact (our rows plus llama.cpp's attention output reproduce its `ffn_inp-0`) |
+| Whole model, per prompt | `batch/*.bin` | Teacher-forced (prompt plus llama.cpp's tokens): `KL(P_llama || P_engine)` at most 1e-3 on every row with stored logits, and top-1 equal to llama.cpp's on every row where llama.cpp's top two are at least 0.1 logits apart; free-running greedy decoding equal to llama.cpp's for all 64 tokens, or diverging only at such a near-tie. Relative L2 of the logits is reported, not gated: one quantisation flip early in a row moves it by up to about 1e-2 while the distribution and top token stay the same (measured on the tiny model) |
+| Single-token prefill | `single/*.bin` | The same gates with the prompt fed one token at a time |
+| fp16 KV cache | `kv_f16/*.bin` | The same gates with an fp16 cache, against llama.cpp's fp16-cache run |
+
+Measured on the tiny Q8_0 model: stages within 3.4e-7, sub-layers within 1.2e-7 apart from the one row with an fp16 scale flip (3e-4), embedding exact; greedy 64 / 64 and teacher-forced top-1 on every row of every prompt and variant; KL at most 2.4e-5.
+
 ## Engine gates (later phases)
 
 | What | Reference | Gate |
 | --- | --- | --- |
-| GGUF reader | `inventory.json` from gguf-py | Identical metadata, tensor names, types, shapes, offsets and sizes; malformed and truncated files refused with a clear message |
-| Q8-activation path (production) | llama.cpp `batch/*.bin`, same GGUF, f32 KV cache, quantiser policy from `summary.json` | 64/64 greedy tokens on every prompt; on every stored full-logit row relative L2 <= 1e-3 and `KL(P_llama || P_engine)` <= 1e-3 at temperature 1 |
-| fp32-activation path | `deq/*.npy` (float64 on dequantized weights) | Same scale-sensitive gates against an unquantised reference |
-| Q8-activation path, sub-layer by sub-layer | `layers/*.layers.bin` (llama.cpp's output of every sub-layer, its projection inputs and the residual stream around it) | Each engine sub-layer, run on llama.cpp's input, within the layer-local bounds above; localises any engine error to one operation |
-| Prefill | `single/*.bin` and the engine's own `step` | Single-token prefill equals `step` exactly; batched prefill within the scale-sensitive gates and 64/64 tokens |
-| KV cache precision | `kv_f16/*.bin` | An fp16 cache is compared with llama.cpp's fp16-cache run, an f32 cache with the f32 runs |
-| Threads | 1 thread | Bit-identical |
-| Embeddings | Reference pipeline for the embedding model | Cosine >= 0.999 per vector; same top-5 ranking on a fixed retrieval set |
-| Incremental SHA-256 (browser) | Known vectors and an independent implementation | 0 bytes, 1 byte, 63, 64 and 65 bytes, several hundred MiB in random chunk sizes, and a write interrupted and resumed |
-
-The engine implements its own `exp`, `sqrt`, `tanh` and friends in freestanding C, so native and WebAssembly scalar builds stay bit-identical through the whole forward pass and no gate depends on the platform libm.
+| fp32-activation path | `deq/*.npy` (float64 on dequantized weights) | Scale-sensitive gates against an unquantised reference |
+| WebAssembly builds | The native engine | Scalar bit-identical to native; SIMD within the per-row term bound; bit-identical across 1, 2, 4 and 8 workers |
 
 ## Benchmarks (`07_bench.sh`)
 

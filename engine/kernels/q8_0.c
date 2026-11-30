@@ -40,6 +40,7 @@
 #include "fp16.h"
 #include "status.h"
 #include "arena.h"
+#include "q8_0.h"
 
 #if defined(__wasm__)
 #  define BPL_WASM 1
@@ -121,7 +122,6 @@ EXPORT(rows_stride_q8_0) u32 rows_stride_q8_0(u32 K) { return bpl_valid_k(K) ? K
 // Parity runs use the policy of the machine that produced the reference (recorded in its summary).
 // If id overflows (amax below about 1e-36) every q is 0; the fp16 scale is 0 there, so the block
 // contributes nothing either way.
-enum { BPL_Q8_GGML_REF = 0, BPL_Q8_GGML_X86 = 1, BPL_Q8_GGML_ARM = 2 };
 static inline float bpl_absf(float x) { return x < 0.f ? -x : x; }
 static inline int bpl_is_finite(float x) { return x - x == 0.f; }   // false for Inf and NaN
 // Exact round-half-away-from-zero (roundf semantics) without libm: v - trunc(v) is exact in float.
@@ -292,17 +292,7 @@ void matmul_q8_0_rows(const u8 *restrict W, const i8 *restrict xq, const float *
 // ---------------------------------------------------------------------------------------------
 // Tensors: descriptor, transactional ingestion, checked matmul.
 #define BPL_TENSOR_MAGIC 0x544C5042u          /* "BPLT" */
-enum { BPL_T_UNALLOCATED = 0, BPL_T_INGESTING = 1, BPL_T_READY = 2, BPL_T_INVALID = 3 };
-enum { BPL_LAYOUT_GGUF = 1, BPL_LAYOUT_ROWS = 2 };
-enum { BPL_F_NEG128 = 1u, BPL_F_NEG_SCALE = 2u, BPL_F_SUBNORMAL_SCALE = 4u };
-
-typedef struct {
-    u32 magic, state, layout, flags, rows, K;
-    u32 slot, reserved;        // index of this tensor's registry entry
-    u64 bytes;                 // size of the tensor's data in its layout
-    u64 blocks_total, blocks_done;
-    u8 *data;
-} bpl_tensor;
+// bpl_tensor, its states, layouts and flags are declared in q8_0.h.
 
 EXPORT(bpl_tensor_sizeof) u32 bpl_tensor_sizeof(void) { return (u32)sizeof(bpl_tensor); }
 

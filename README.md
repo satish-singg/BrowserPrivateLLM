@@ -11,7 +11,9 @@ The first target model is Qwen3-0.6B. The kernels are C (`wasm_simd128.h` intrin
 
 - **Tokenizer.** Qwen2 / Qwen3 byte-level BPE in freestanding C, native and as a 67 KB WebAssembly module: added tokens, NFC and the pre-tokenizer exactly as the Hugging Face tokenizer applies them (Unicode tables generated from the versions it uses and checked against it on every code point), streaming UTF-8 decoding. It matches the Hugging Face ids on all 2,213 strings of the Qwen3 fixture.
 
-No model runs end to end yet: the GGUF reader, forward pass and browser app are the next phases. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`).
+- **Native engine.** A validated GGUF reader and the Qwen3 runtime in freestanding C, following llama.cpp's arithmetic order; on the tiny test model it matches llama.cpp sub-layer by sub-layer to about 1e-7 and generates the same 64 greedy tokens on every prompt. Qwen3-0.6B Q8_0 is checked the same way on a machine with the model.
+
+The model does not run in the browser yet: WebAssembly builds of the whole engine and the browser app are the next phases. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`).
 
 The phases are in [docs/roadmap.md](docs/roadmap.md).
 
@@ -33,9 +35,10 @@ Reference data, on a machine that can reach huggingface.co:
 bash scripts/01_fetch_models.sh     # pinned GGUF and tokenizer files into models/, SHA-256 verified
 bash scripts/02_build_reference.sh  # pinned llama.cpp build, then reference/ for every enabled model
 bash scripts/06_test_tokenizer.sh   # tokenizer tests, including each fetched model's own vocabulary
+bash scripts/08_test_model.sh       # GGUF reader and Qwen3 runtime against llama.cpp, every fetched model
 ```
 
-The tokenizer tests also run without the models (`02_build_reference.sh --tiny-only` provides what they need).
+The tokenizer and model tests also run without the models, on the tiny test models (`02_build_reference.sh --tiny-only` provides what they need).
 
 Every script finds the project root from its own location, writes its log to `logs/`, is safe to re-run, resumes where it stopped and says when all its work is already finished.
 
@@ -45,13 +48,15 @@ Every script finds the project root from its own location, writes its log to `lo
 BrowserPrivateLLM/
 ├── engine/kernels/        q8_0.c, fp16.h, status.h, arena.h (one source, five WebAssembly builds + native)
 ├── engine/tokenizer/      tokenizer.c, tokenizer.h, unicode_tables.h (generated)
-├── tests/native/          test_kernels.c, test_arena_tu.c, test_tokenizer.c
+├── engine/gguf/           gguf.c, gguf.h
+├── engine/runtime/        qwen3.c, qwen3.h, bpl_math.h
+├── tests/native/          test_kernels.c, test_arena_tu.c, test_tokenizer.c, test_gguf.c, test_qwen3.c
 ├── tests/node/            common.mjs, pool.mjs, pool_worker.mjs, test_*.mjs, bench_q8_0.mjs
 ├── tests/reference/       test_fetch_models.py, test_act_emulation.py
 ├── tests/tokenizer/       qwen3_fixture.jsonl.gz (from the real-model reference run), qwen3_overlay.json
 ├── tools/reference/       fetch_models.py, bpl_reference.cpp + CMakeLists.txt, build_reference.py, qwen3_model.py,
 │                          qwen3_layers.py, qwen3_numpy.py, ggml_emul.py, gguf_inventory.py, tokenizer_corpus.py,
-│                          tok_vectors.py, make_tiny_qwen3.py, refbin.py
+│                          tok_vectors.py, check_gguf_reader.py, check_qwen3_generate.py, make_tiny_qwen3.py, refbin.py
 ├── tools/unicode/         gen_unicode_tables.py
 ├── config/                models.json (pinned files), reference_prompts.json
 ├── .github/workflows/     test.yml
@@ -74,12 +79,14 @@ BrowserPrivateLLM/
 | `05_test_node.sh` | Native tests, then parity, fp16, Q8_0 and thread tests in Node.js, the Q8_0 parity test against the pinned ggml (when `build/reference/` exists), then the offline fetcher test; exits non-zero on any failure |
 | `06_test_tokenizer.sh` | Tokenizer tests natively and as WebAssembly: Unicode tables against the oracle, lossy UTF-8, the committed Qwen3 fixture, the tiny model's fixture, and every fetched model on its own vocabulary |
 | `07_bench.sh` | Single-thread benchmark on every Qwen3-0.6B tensor shape (synthetic, and real tensors when the model is present), then 1-8 workers on a 272 MiB matrix |
+| `08_test_model.sh` | GGUF reader against `inventory.json` (and fuzzed on the tiny models); the Qwen3 runtime layer-local and whole-model against llama.cpp for every model with reference data; `--models ID,...` |
 
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): engine, model runtimes, loading, job dispatch, threads, memory budget
 - [docs/kernels.md](docs/kernels.md): checked API, tensor lifecycle, layouts, builds and their numerical guarantees
 - [docs/tokenizer.md](docs/tokenizer.md): encoding steps, the Unicode data and its versions, memory, decoding
+- [docs/runtime.md](docs/runtime.md): the GGUF reader's validation and the Qwen3 runtime's operations
 - [docs/testing.md](docs/testing.md): every correctness gate, tolerance types and the benchmark method
 - [docs/reference-data.md](docs/reference-data.md): what phase 2 produces, file formats, how to run it
 - [docs/privacy.md](docs/privacy.md): what the app enforces, what it only observes, storage encryption, documents
