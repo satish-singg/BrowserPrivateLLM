@@ -34,9 +34,16 @@ static u64 rd(const u8 *p, int n) {
     return x;
 }
 
+// a * b without overflow, in 32-bit halves (a 64-bit overflow test would need a 128-bit multiply,
+// which freestanding WebAssembly has no library routine for)
 static int mul_ok(u64 a, u64 b, u64 *r) {
-    if (a && b > ~0ull / a) return 0;
-    *r = a * b;
+    u64 ah = a >> 32, al = a & 0xFFFFFFFFu, bh = b >> 32, bl = b & 0xFFFFFFFFu;
+    if (ah && bh) return 0;
+    u64 mid = ah * bl + al * bh;                      // one of the two terms is 0
+    if (mid >> 32) return 0;
+    u64 lo = al * bl, res = lo + (mid << 32);
+    if (res < lo) return 0;
+    *r = res;
     return 1;
 }
 

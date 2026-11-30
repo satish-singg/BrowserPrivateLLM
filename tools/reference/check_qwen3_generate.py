@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Gates for the engine's whole-model runs (tests/native/test_qwen3.c generate) against llama.cpp.
 
-  check_qwen3_generate.py RESULT.json DEQ.json [--same-as OTHER_RESULT.json]    exit code 1 if a gate fails
+  check_qwen3_generate.py RESULT.json DEQ.json [--same-as OTHER_RESULT.json LABEL]    exit code 1 if a gate fails
 
 DEQ.json is the reference pipeline's whole-model comparison for the same prompt (reference/<id>/deq/):
 how far the independent float64 Qwen3, with llama.cpp's activation quantisation emulated, lands from
@@ -19,7 +19,8 @@ code with the engine, is the scale for the logit gates:
   * free-running greedy decoding equal to llama.cpp's for every generated token, or diverging only at a
     position where llama.cpp's top-2 were within NEAR_TIE;
   * with --same-as: the teacher-forced logits bit-identical to the other run's (single-token prefill must
-    equal batched prefill exactly, as it does in llama.cpp for Q8_0).
+    equal batched prefill exactly, as it does in llama.cpp for Q8_0; the scalar WebAssembly build must
+    equal the native engine exactly). LABEL names the other run in the output.
 """
 import json
 import statistics
@@ -27,9 +28,9 @@ import sys
 
 NEAR_TIE = 0.1
 args = sys.argv[1:]
-same = None
+same = same_label = None
 if "--same-as" in args:
-    k = args.index("--same-as"); same = args[k + 1]; del args[k:k + 2]
+    k = args.index("--same-as"); same, same_label = args[k + 1], args[k + 2]; del args[k:k + 3]
 d, ref = json.load(open(args[0])), json.load(open(args[1]))["emulated"]
 tf, problems = d["teacher_forced"], []
 full = [r for r in tf if "kl" in r]
@@ -58,11 +59,12 @@ if agree < n_gen:
 same_note = ""
 if same:
     if json.load(open(same))["logits_hash"] != d["logits_hash"]:
-        problems.append("logits not bit-identical to the batched run")
+        problems.append(f"logits not bit-identical to {same_label}")
     else:
-        same_note = "; logits bit-identical to batched prefill"
+        same_note = f"; logits bit-identical to {same_label}"
 print(f"greedy {greedy_note}; teacher-forced top-1 {len(tf) - len(dis)}/{len(tf)}"
       f"{f' ({len(dis)} near-tie)' if dis and not hard else ''}; KL max {kl_max:.1e} (reference {ref['max_kl']:.1e}, bound {kl_bound:.1e}); "
-      f"rel L2 median {rel_med:.1e} (reference {ref['median_rel_l2']:.1e}){same_note}; {d['seconds_teacher_forced'] + d['seconds_greedy']:.1f} s"
+      f"rel L2 median {rel_med:.1e} (reference {ref['median_rel_l2']:.1e}){same_note}"
+      f"{'; ' + d['tokenizer'] if 'tokenizer' in d else ''}; {d['seconds_teacher_forced'] + d['seconds_greedy']:.1f} s"
       + ("" if not problems else " - FAILED: " + "; ".join(problems)))
 sys.exit(1 if problems else 0)

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 03_build_engine.sh - builds every WebAssembly variant of the kernels, and the tokenizer module, into build/.
+# 03_build_engine.sh - builds every WebAssembly variant of the kernels, the tokenizer module and the whole
+# engine (kernels, GGUF reader, Qwen3 runtime, tokenizer; scalar and SIMD128) into build/.
 # A build is redone when its source files, its flags or the compiler version change
 # (each output has a .stamp file holding a hash of all three). Safe to re-run.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
@@ -11,11 +12,16 @@ ZIG_SHA="$(bpl_sha256 "$ZIG_EXE")"   # identity of the compiler binary, recorded
 mkdir -p "$BPL_BUILD"
 
 KDIR="$BPL_ROOT/engine/kernels"
-SRC_HASH="$(cat "$KDIR"/*.c "$KDIR"/*.h "$BPL_ROOT"/engine/tokenizer/*.c "$BPL_ROOT"/engine/tokenizer/*.h | bpl_sha256 | cut -c1-16)"   # every engine source and header
+SRC_HASH="$(cat "$BPL_ROOT"/engine/*/*.c "$BPL_ROOT"/engine/*/*.h | bpl_sha256 | cut -c1-16)"   # every engine source and header
 TOK_EXPORTS=""
 for f in bpl_tok_mem_bytes bpl_tok_init bpl_tok_n_tokens bpl_tok_type bpl_tok_token_bytes bpl_tok_find_added \
          bpl_tok_scratch_bytes bpl_tok_max_ids bpl_tok_encode bpl_tok_nfc_scratch_bytes bpl_tok_nfc \
          bpl_utf8_stream_push bpl_utf8_stream_finish; do TOK_EXPORTS+=" -Wl,--export=$f"; done
+ENGINE_EXPORTS="$TOK_EXPORTS"
+for f in bpl_gguf_mem_bytes bpl_gguf_parse bpl_gguf_error bpl_gguf_str_array_bytes bpl_gguf_str_array bpl_gguf_i32_array \
+         bpl_qwen3_plan bpl_qwen3_create bpl_qwen3_destroy bpl_qwen3_hp bpl_qwen3_n_weights bpl_qwen3_weight bpl_qwen3_stage \
+         bpl_qwen3_ingest bpl_qwen3_ready bpl_qwen3_eval bpl_argmax; do ENGINE_EXPORTS+=" -Wl,--export=$f"; done
+ENGINE_SRC="engine/kernels/q8_0.c engine/gguf/gguf.c engine/runtime/qwen3.c engine/tokenizer/tokenizer.c"
 
 COMMON="--target=wasm32-freestanding -O3 -nostdlib -std=c11 -Wall -Wextra -Werror -ffp-contract=off -mbulk-memory -Wl,--no-entry -Wl,--strip-all -Wl,--max-memory=4294901760 -Wl,--export=__heap_base -Wl,--export=__data_end"
 SINGLE="-Wl,--export-memory -Wl,--initial-memory=67108864"
@@ -31,6 +37,8 @@ BUILDS=(
   "q8_0_simd_mt|-msimd128|$SHARED|engine/kernels/q8_0.c"
   "q8_0_relaxed_mt|-msimd128 -mrelaxed-simd -DBPL_RELAXED|$SHARED|engine/kernels/q8_0.c"
   "tokenizer|$TOK_EXPORTS|$SINGLE|engine/tokenizer/tokenizer.c"
+  "engine_scalar|-DBPL_SCALAR $ENGINE_EXPORTS|$SINGLE|$ENGINE_SRC"
+  "engine_simd|-msimd128 $ENGINE_EXPORTS|$SINGLE|$ENGINE_SRC"
 )
 
 built=0
@@ -45,7 +53,8 @@ for entry in "${BUILDS[@]}"; do
     continue
   fi
   # shellcheck disable=SC2086
-  $ZIG cc $COMMON $vflags $mflags "$BPL_ROOT/$src" -o "$out"
+  srcs=(); for f in $src; do srcs+=("$BPL_ROOT/$f"); done
+  $ZIG cc $COMMON $vflags $mflags "${srcs[@]}" -o "$out"
   echo "$stamp" > "$out.stamp"
   mv "$out.flags.new" "$out.flags"
   echo "[03_build_engine] built: $name.wasm ($(wc -c < "$out") bytes, zig $ZIG_VER)"

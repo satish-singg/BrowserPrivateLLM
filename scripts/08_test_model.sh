@@ -5,10 +5,12 @@
 #   * GGUF reader: every key, array and tensor identical to inventory.json; the tiny files also fuzzed
 #     (every header prefix and truncation, 20,000 corrupted headers) with undefined-behaviour traps on;
 #   * layer-local: every engine sub-layer on llama.cpp's own input, per prompt (the strict check);
+#   * the same whole-model runs on the WebAssembly engine (app/engine.mjs in Node): the scalar build
+#     bit-identical to the native engine, the SIMD build within the gates;
 #   * whole model: teacher-forced logits on every recorded row and free-running greedy decoding, per
 #     prompt, plus single-token prefill (bit-identical to batched) and the fp16 KV cache on the first
 #     prompt; the logit gates are scaled by the float64 reference's distance from llama.cpp (deq/).
-# Models the runtime does not support yet are reported and skipped (Q4_K_M is phase 5).
+# Models the runtime does not support yet are reported and skipped (Q4_K_M is phase 7).
 # Resumable: a step whose binary and inputs are unchanged is not run again (its saved result is shown).
 #   bash scripts/08_test_model.sh
 #   bash scripts/08_test_model.sh --models qwen3-0.6b-q8_0
@@ -22,6 +24,8 @@ while (($#)); do
   esac
 done
 ZIG="$(bpl_zig)"
+bpl_need_node
+bash "$BPL_ROOT/scripts/03_build_engine.sh" | tail -1   # the WebAssembly engine builds
 ZIG_EXE="$($ZIG env | sed -n 's/.*\.zig_exe = "\(.*\)",/\1/p')"
 PY="$BPL_VENV/bin/python"
 LLAMA_SHA="$(python3 -c "import json; print(json.load(open('$BPL_ROOT/config/models.json'))['llama_cpp']['commit'])")"
@@ -109,12 +113,25 @@ for entry in "${MODELS[@]}"; do
     local v="$1" p="$2" kv="$3" pre="$4" label="$5"; shift 5
     local j="$OUT/results/$mid/gen_${v}_$p.json" deq="$ref/deq/$p.json"
     step "$mid/gen_${v}_$p" "$label" "$gguf" "$ref/$v/$p.bin" "$deq" "$@" -- \
-      bash -c "'$OUT/test_qwen3' generate '$gguf' '$ref/$v/$p.bin' '$policy' $kv $pre '$j' && '$PY' '$BPL_ROOT/tools/reference/check_qwen3_generate.py' '$j' '$deq' ${*:+--same-as '$*'}"
+      bash -c "'$OUT/test_qwen3' generate '$gguf' '$ref/$v/$p.bin' '$policy' $kv $pre '$j' && '$PY' '$BPL_ROOT/tools/reference/check_qwen3_generate.py' '$j' '$deq' ${*:+--same-as '$*' 'batched prefill'}"
   }
   for p in "${names[@]}"; do run_gen batch "$p" f32 batch "whole model $p"; done
   first="${names[0]}"
   [[ -f "$ref/single/$first.bin" ]] && run_gen single "$first" f32 single "single-token prefill $first" "$OUT/results/$mid/gen_batch_$first.json"
   [[ -f "$ref/kv_f16/$first.bin" ]] && run_gen kv_f16 "$first" f16 batch "fp16 KV cache $first"
+  # the whole engine as WebAssembly: the scalar build bit-identical to native, the SIMD build within the gates
+  run_wasm() {   # BUILD VARIANT_DIR PROMPT KV PREFILL LABEL
+    local b="$1" v="$2" p="$3" kv="$4" pre="$5" label="$6"
+    local j="$OUT/results/$mid/wasm_${b}_${v}_$p.json" deq="$ref/deq/$p.json" nat="$OUT/results/$mid/gen_${v}_$p.json"
+    local same=""; [[ "$b" == scalar ]] && same="--same-as '$nat' 'the native engine'"
+    step "$mid/wasm_${b}_${v}_$p" "$label" "$gguf" "$ref/$v/$p.bin" "$deq" "$nat" "$BPL_BUILD/engine_$b.wasm" "$BPL_ROOT/app/engine.mjs" \
+      "$BPL_ROOT/tests/node/test_engine_wasm.mjs" -- \
+      bash -c "node '$BPL_ROOT/tests/node/test_engine_wasm.mjs' $b '$gguf' '$ref/$v/$p.bin' '$policy' $kv $pre '$j' && '$PY' '$BPL_ROOT/tools/reference/check_qwen3_generate.py' '$j' '$deq' $same"
+  }
+  for p in "${names[@]}"; do run_wasm scalar batch "$p" f32 batch "WebAssembly scalar $p"; done
+  for p in "${names[@]}"; do run_wasm simd batch "$p" f32 batch "WebAssembly SIMD $p"; done
+  [[ -f "$ref/single/$first.bin" ]] && run_wasm simd single "$first" f32 single "WebAssembly SIMD single-token prefill $first"
+  [[ -f "$ref/kv_f16/$first.bin" ]] && run_wasm simd kv_f16 "$first" f16 batch "WebAssembly SIMD fp16 KV cache $first"
 done
 
 if (( FAILED )); then echo "[08_test_model] $FAILED step(s) FAILED"; exit 1; fi

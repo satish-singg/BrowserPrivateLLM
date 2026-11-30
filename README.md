@@ -13,7 +13,9 @@ The first target model is Qwen3-0.6B. The kernels are C (`wasm_simd128.h` intrin
 
 - **Native engine.** A validated GGUF reader and the Qwen3 runtime in freestanding C, following llama.cpp's arithmetic order; on Qwen3-0.6B Q8_0 every operation matches llama.cpp to within 4.2e-6 given the same input, the embedding is bit-exact, and the whole model lands as close to llama.cpp as an independent float64 implementation does, with the same greedy tokens wherever llama.cpp's choice is not a near-tie.
 
-The model does not run in the browser yet: WebAssembly builds of the whole engine and the browser app are the next phases. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`).
+- **WebAssembly engine.** The whole engine as one 115 KB module with a plain JavaScript host; in Node the scalar build reproduces the native engine bit for bit and the SIMD build passes the same gates against llama.cpp.
+
+The browser app (download into the browser's storage, then chat) is the next phase. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`).
 
 The phases are in [docs/roadmap.md](docs/roadmap.md).
 
@@ -50,6 +52,7 @@ BrowserPrivateLLM/
 ├── engine/tokenizer/      tokenizer.c, tokenizer.h, unicode_tables.h (generated)
 ├── engine/gguf/           gguf.c, gguf.h
 ├── engine/runtime/        qwen3.c, qwen3.h, bpl_math.h
+├── app/                   engine.mjs (JavaScript host of the WebAssembly engine, shared by tests and the app)
 ├── tests/native/          test_kernels.c, test_arena_tu.c, test_tokenizer.c, test_gguf.c, test_qwen3.c
 ├── tests/node/            common.mjs, pool.mjs, pool_worker.mjs, test_*.mjs, bench_q8_0.mjs
 ├── tests/reference/       test_fetch_models.py, test_act_emulation.py
@@ -74,12 +77,12 @@ BrowserPrivateLLM/
 | `00_setup.sh` | Installs the pinned Zig inside the project, and Node.js 22 LTS into `.tools/node/` if no Node.js 18+ is present |
 | `01_fetch_models.sh` | Downloads the enabled entries of `config/models.json` with HTTP Range resumption; verifies size and SHA-256; `--only ID,...` and `--include-disabled` |
 | `02_build_reference.sh` | Fetches llama.cpp at the pinned commit, builds `bpl_reference` (system compiler or Zig), runs the tiny-model check, then produces `reference/` for each model; `--models ID,...`, `--threads N`, `--tiny-only` |
-| `03_build_engine.sh` | Builds the five WebAssembly kernel variants and `tokenizer.wasm` into `build/`, with the exact compiler command next to each file; rebuilds only when sources, flags or the compiler change |
+| `03_build_engine.sh` | Builds the five WebAssembly kernel variants, `tokenizer.wasm` and the whole engine (`engine_scalar.wasm`, `engine_simd.wasm`) into `build/`, with the exact compiler command next to each file; rebuilds only when sources, flags or the compiler change |
 | `04_test_native.sh` | Builds and runs the native kernel tests, including a host in a separate translation unit; writes the fixture for the native-vs-WebAssembly parity test |
 | `05_test_node.sh` | Native tests, then parity, fp16, Q8_0 and thread tests in Node.js, the Q8_0 parity test against the pinned ggml (when `build/reference/` exists), then the offline fetcher test; exits non-zero on any failure |
 | `06_test_tokenizer.sh` | Tokenizer tests natively and as WebAssembly: Unicode tables against the oracle, lossy UTF-8, the committed Qwen3 fixture, the tiny model's fixture, and every fetched model on its own vocabulary |
 | `07_bench.sh` | Single-thread benchmark on every Qwen3-0.6B tensor shape (synthetic, and real tensors when the model is present), then 1-8 workers on a 272 MiB matrix |
-| `08_test_model.sh` | GGUF reader against `inventory.json` (and fuzzed on the tiny models); the Qwen3 runtime layer-local and whole-model against llama.cpp for every model with reference data; `--models ID,...` |
+| `08_test_model.sh` | GGUF reader against `inventory.json` (and fuzzed on the tiny models); the Qwen3 runtime layer-local and whole-model against llama.cpp for every model with reference data, natively and as WebAssembly; `--models ID,...` |
 
 ## Documentation
 

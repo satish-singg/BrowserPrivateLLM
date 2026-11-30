@@ -1,0 +1,183 @@
+// engine.mjs - JavaScript host for the WebAssembly engine (build/engine_*.wasm): memory, GGUF header,
+// model loading, evaluation and the tokenizer. Plain ES module with no Node or browser APIs, so the Node
+// tests and the browser app use the same code.
+//
+// A model is read through a source: { size, read(offset, length) -> Promise<Uint8Array> } (a file on
+// disk in Node, a file in the browser's private storage in the app). The header is read in growing
+// pieces as the reader asks, and each weight is streamed through the engine's staging buffer, so the
+// file is never held whole in JavaScript.
+
+const NEED_MORE = -22;
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+export class EngineError extends Error {}
+
+export class Engine {
+  // wasm: bytes or a compiled WebAssembly.Module of build/engine_scalar.wasm or engine_simd.wasm
+  static async create(wasm) {
+    const mod = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
+    const inst = await WebAssembly.instantiate(mod, {});
+    return new Engine(inst);
+  }
+
+  constructor(inst) {
+    this.x = inst.exports;
+    this.mem = this.x.memory;
+    this.top = (this.x.__heap_base.value + 63) & ~63;
+    this.model = 0;
+  }
+
+  // ---- memory: a bump allocator above __heap_base (everything the engine keeps lives there)
+  alloc(n, align = 64) {
+    const p = Math.ceil(this.top / align) * align;
+    const end = p + n;
+    if (end > 4294901760) throw new EngineError(`out of WebAssembly memory (${(end / 2 ** 20).toFixed(0)} MiB needed)`);
+    const have = this.mem.buffer.byteLength;
+    if (end > have) {
+      try { this.mem.grow(Math.ceil((end - have) / 65536)); }
+      catch (e) { throw new EngineError(`the browser refused ${((end - have) / 2 ** 20).toFixed(0)} MiB more memory (${e.message})`); }
+    }
+    this.top = end;
+    return p;
+  }
+  get u8() { return new Uint8Array(this.mem.buffer); }
+  get dv() { return new DataView(this.mem.buffer); }
+  put(bytes) { const p = this.alloc(bytes.length, 8); this.u8.set(bytes, p); return p; }
+  cstr(s) { return this.put(enc.encode(s + '\0')); }
+  str(p) { const u = this.u8; let e = p; while (u[e]) e++; return dec.decode(u.subarray(p, e)); }
+  mark() { return this.top; }
+  release(m) { this.top = m; }
+
+  // ---- model
+  // opts: { nCtx, nBatch, kvF16, policy (0 ggml_ref, 1 x86, 2 arm) }; onProgress(doneBytes, totalBytes)
+  async loadModel(source, opts, onProgress = () => {}) {
+    const x = this.x;
+    // header, read in growing pieces
+    let have = Math.min(source.size, 1 << 20);
+    let hdr = this.put(await source.read(0, have));
+    const g = this.alloc(256, 8), needp = this.alloc(8, 8);
+    const memBytes = Number(x.bpl_gguf_mem_bytes(hdr, BigInt(have)));
+    if (!memBytes) throw new EngineError('not a GGUF file this engine reads (magic, version or counts)');
+    const gmem = this.alloc(memBytes, 8);
+    for (;;) {
+      const rc = x.bpl_gguf_parse(g, hdr, BigInt(have), BigInt(source.size), gmem, BigInt(memBytes), needp);
+      if (rc === 0) break;
+      if (rc !== NEED_MORE) throw new EngineError(`GGUF: ${this.str(x.bpl_gguf_error(g))}`);
+      const need = Number(this.dv.getBigUint64(needp, true));
+      const more = await source.read(have, need - have);
+      const nh = this.alloc(need, 8);
+      this.u8.copyWithin(nh, hdr, hdr + have);
+      this.u8.set(more, nh + have);
+      hdr = nh; have = need;
+    }
+    this.gguf = g;
+    // plan and create
+    const o = this.alloc(16, 8), whyp = this.alloc(4, 4), bytesp = this.alloc(8, 8);
+    [opts.nCtx, opts.nBatch, opts.kvF16 ? 1 : 0, opts.policy].forEach((v, i) => this.dv.setUint32(o + 4 * i, v, true));
+    let rc = x.bpl_qwen3_plan(g, o, bytesp, whyp);
+    if (rc) throw new EngineError(`model: ${this.str(this.dv.getUint32(whyp, true))}`);
+    const bytes = Number(this.dv.getBigUint64(bytesp, true));
+    const mem = this.alloc(bytes, 64), mp = this.alloc(4, 4);
+    rc = x.bpl_qwen3_create(mem, BigInt(bytes), g, o, mp, whyp);
+    if (rc) throw new EngineError(`model: ${this.str(this.dv.getUint32(whyp, true))}`);
+    const m = this.dv.getUint32(mp, true);
+    // stream every weight through the staging buffer
+    const sbp = this.alloc(4, 4), stage = x.bpl_qwen3_stage(m, sbp), sb = this.dv.getUint32(sbp, true);
+    const offp = this.alloc(8, 8), nbp = this.alloc(8, 8), namep = this.alloc(4, 4);
+    const nw = x.bpl_qwen3_n_weights(m);
+    let total = 0, done = 0;
+    for (let i = 0; i < nw; i++) { x.bpl_qwen3_weight(m, i, offp, nbp, namep); total += Number(this.dv.getBigUint64(nbp, true)); }
+    for (let i = 0; i < nw; i++) {
+      x.bpl_qwen3_weight(m, i, offp, nbp, namep);
+      const off = Number(this.dv.getBigUint64(offp, true)), nb = Number(this.dv.getBigUint64(nbp, true));
+      for (let d = 0; d < nb;) {
+        const k = Math.min(sb, nb - d);
+        this.u8.set(await source.read(off + d, k), stage);
+        rc = x.bpl_qwen3_ingest(m, i, k);
+        if (rc) throw new EngineError(`loading ${this.str(this.dv.getUint32(namep, true))} failed (status ${rc})`);
+        d += k; done += k;
+      }
+      onProgress(done, total);
+    }
+    if (!x.bpl_qwen3_ready(m)) throw new EngineError('model incomplete after loading every weight');
+    this.model = m;
+    const hp = x.bpl_qwen3_hp(m), u = (k) => this.dv.getUint32(hp + 4 * k, true);
+    this.hp = { nEmbd: u(0), nLayer: u(1), nHead: u(2), nHeadKv: u(3), headDim: u(4), nFf: u(5), nVocab: u(6), nCtxTrain: u(7), tied: u(8) };
+    this.opts = opts;
+    this.ioMark = this.mark();
+    return this.hp;
+  }
+
+  // Run tokens at positions pos0..; returns a Float32Array copy of the logits (last row, or every row).
+  eval(tokens, pos0, allRows = false) {
+    const x = this.x, V = this.hp.nVocab, m0 = this.mark();
+    try {
+      const tp = this.alloc(4 * tokens.length, 4);
+      new Int32Array(this.mem.buffer, tp, tokens.length).set(tokens);
+      const rows = allRows ? tokens.length : 1;
+      const lp = this.alloc(4 * rows * V, 64);
+      const rc = x.bpl_qwen3_eval(this.model, tp, tokens.length, pos0, lp, allRows ? 1 : 0);
+      if (rc) throw new EngineError(`eval failed (status ${rc})`);
+      return new Float32Array(this.mem.buffer.slice(lp, lp + 4 * rows * V));
+    } finally { this.release(m0); }
+  }
+
+  // ---- tokenizer, from the GGUF vocabulary
+  initTokenizer() {
+    const x = this.x, g = this.gguf, nP = this.alloc(8, 8), bP = this.alloc(8, 8);
+    const strArr = (key) => {
+      const k = this.cstr(key);
+      if (x.bpl_gguf_str_array_bytes(g, k, nP, bP)) throw new EngineError(`GGUF has no ${key}`);
+      const n = Number(this.dv.getBigUint64(nP, true)), b = Number(this.dv.getBigUint64(bP, true));
+      const text = this.alloc(b + 1, 8), off = this.alloc(4 * (n + 1), 4);
+      if (x.bpl_gguf_str_array(g, k, text, off)) throw new EngineError(`cannot read ${key}`);
+      return { n, text, off };
+    };
+    const toks = strArr('tokenizer.ggml.tokens'), merges = strArr('tokenizer.ggml.merges');
+    const types = this.alloc(4 * toks.n, 4), k = this.cstr('tokenizer.ggml.token_type');
+    if (x.bpl_gguf_i32_array(g, k, types, BigInt(toks.n), nP)) throw new EngineError('cannot read tokenizer.ggml.token_type');
+    const src = this.alloc(28, 4);
+    [toks.n, toks.text, toks.off, types, merges.n, merges.text, merges.off].forEach((v, i) => this.dv.setUint32(src + 4 * i, v, true));
+    const tb = x.bpl_tok_mem_bytes(src);
+    if (!tb) throw new EngineError('malformed tokenizer vocabulary');
+    const tm = this.alloc(tb, 8), tp = this.alloc(4, 4);
+    const rc = x.bpl_tok_init(tm, tb, src, tp);
+    if (rc) throw new EngineError(`tokenizer init failed (status ${rc})`);
+    this.tok = this.dv.getUint32(tp, true);
+    this.ioMark = this.mark();
+  }
+
+  encode(text, parseSpecial = true) {
+    const x = this.x, m0 = this.mark();
+    try {
+      const b = enc.encode(text), tp = this.put(b);
+      const sb = x.bpl_tok_scratch_bytes(b.length), cap = x.bpl_tok_max_ids(b.length);
+      const sp = this.alloc(sb, 8), ip = this.alloc(4 * cap, 4), np = this.alloc(4, 4);
+      const rc = x.bpl_tok_encode(this.tok, tp, b.length, parseSpecial ? 1 : 0, ip, cap, np, sp, sb);
+      if (rc) throw new EngineError(`tokenizer: status ${rc}`);
+      return Array.from(new Int32Array(this.mem.buffer, ip, this.dv.getUint32(np, true)));
+    } finally { this.release(m0); }
+  }
+
+  // Streaming decoder: push(id) returns the text completed by that token (UTF-8 split across tokens is
+  // held until it completes); finish() returns what is left.
+  decoder() {
+    const x = this.x, st = this.alloc(8, 4), bp = this.alloc(4, 4), lp = this.alloc(4, 4), out = this.alloc(4096, 8);
+    this.u8.fill(0, st, st + 8);
+    const self = this;
+    return {
+      push(id) {
+        if (x.bpl_tok_token_bytes(self.tok, id, bp, lp)) return '';
+        let src = self.dv.getUint32(bp, true), n = self.dv.getUint32(lp, true), s = '';
+        while (n > 0) {
+          const k = Math.min(n, 1000);
+          const w = x.bpl_utf8_stream_push(st, src, k, out);
+          s += dec.decode(self.u8.subarray(out, out + w));
+          src += k; n -= k;
+        }
+        return s;
+      },
+      finish() { const w = x.bpl_utf8_stream_finish(st, out); return dec.decode(self.u8.subarray(out, out + w)); },
+    };
+  }
+}

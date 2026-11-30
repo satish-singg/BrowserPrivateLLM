@@ -36,6 +36,10 @@ Loading streams each weight's file bytes through the staging buffer into `bpl_qw
 
 Single sub-layers are exposed too (`bpl_qwen3_attention`, `_ffn`, `_project`, `_final_norm`, `_lm_head`, `_embed`), so the tests can run each one on llama.cpp's own input.
 
+## WebAssembly host (`app/engine.mjs`)
+
+`03_build_engine.sh` links the kernels, the GGUF reader, the runtime and the tokenizer into one module, `build/engine_scalar.wasm` or `build/engine_simd.wasm` (about 115 KB). `app/engine.mjs` drives it with no Node or browser APIs, so the tests and the browser app share it: a bump allocator above `__heap_base` that grows memory and names the size when the browser refuses; `loadModel(source, opts)` reads the header in growing pieces from any `{ size, read(offset, length) }` source and streams each weight through the staging buffer; `eval(tokens, pos0, allRows)`; `initTokenizer()` builds the tokenizer from the GGUF's own vocabulary, with `encode()` and a streaming `decoder()`.
+
 ## Tests
 
 `scripts/08_test_model.sh` runs every check in [testing.md](testing.md#engine-tests-08_test_modelsh) on the tiny models and, where fetched, on Qwen3-0.6B.
