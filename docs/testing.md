@@ -90,7 +90,7 @@ Measured on Qwen3-0.6B Q8_0 (JioPC, x86 policy): GGUF reader identical to the in
 | SHA-256 | Node's crypto | Identical on 15 sizes around every padding case, fed whole and in odd chunks |
 | Chat template | The model's own Jinja template (llama.cpp's `Qwen-Qwen3-0.6B.jinja`, rendered by jinja2) | Identical text on chats with and without a system message, earlier reasoned turns, non-Latin text, thinking on and off; control tokens are separate parts, so typed `<|im_start|>` stays text |
 | Sampling | - | Greedy and top-k 1 equal argmax; draws follow the tempered probabilities (within 2 %); top-p keeps the smallest nucleus |
-| The app in headless Chrome | The tiny model | The engine starts (SIMD128); a download cut off after a third resumes with a Range request and is verified by SHA-256; the model loads from the browser's storage; two greedy turns complete, the second reusing the KV cache; the model is still stored after a reload and can be deleted; a picked file loads and chats; no page or console errors |
+| The app in headless Chrome | The tiny model | The engine starts (SIMD128); a download cut off after a third resumes with a Range request and is verified by SHA-256; the model loads from the browser's storage; the chosen context size is used; two greedy turns complete, the second reusing the KV cache; an attached text file goes into the prompt and the message shows it, a binary file is refused, and a message too long for the context is refused with its text and file given back; the model is still stored after a reload and can be deleted; a picked file loads and chats; no page or console errors |
 
 ## Engine gates (later phases)
 

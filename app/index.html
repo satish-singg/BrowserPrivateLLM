@@ -27,6 +27,10 @@
   footer .inner { max-width: 860px; margin: 0 auto; padding: 10px 16px; }
   textarea { width: 100%; font: inherit; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--panel); color: var(--ink); resize: vertical; min-height: 52px; }
   .err { color: #b3261e; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+  .chip { border: 1px solid var(--line); border-radius: 14px; padding: 2px 4px 2px 10px; font-size: 13px; background: var(--panel); }
+  .chip button { border: 0; padding: 0 6px; background: none; }
+  .files { color: var(--muted); font-size: 13px; margin-bottom: 4px; }
 </style>
 </head>
 <body>
@@ -41,6 +45,14 @@
     <div class="row" style="margin-top:10px">
       <label class="muted">or use a GGUF file from this computer: <input type="file" id="file" accept=".gguf"></label>
     </div>
+    <div class="row" style="margin-top:10px">
+      <label class="muted">context <select id="nCtx">
+        <option value="4096">4,096 tokens (about 1.1 GB of memory)</option>
+        <option value="8192" selected>8,192 tokens (about 1.6 GB)</option>
+        <option value="16384">16,384 tokens (about 2.5 GB)</option>
+      </select></label>
+      <span class="muted">applies when a model is loaded</span>
+    </div>
     <div id="progressBox" hidden style="margin-top:10px"><div class="muted" id="progressText"></div><progress id="progress" max="1" value="0"></progress></div>
     <div class="muted" id="modelInfo" style="margin-top:8px"></div>
     <div class="err" id="err"></div>
@@ -49,6 +61,7 @@
   <div id="chat"></div>
 </main>
 <footer><div class="inner">
+  <div class="chips" id="chips"></div>
   <textarea id="input" placeholder="Load a model, then type a message (Enter to send, Shift+Enter for a new line)" disabled></textarea>
   <div class="row" style="margin-top:6px; justify-content: space-between">
     <div class="row">
@@ -57,6 +70,7 @@
       <label class="muted">max tokens <input type="number" id="maxTokens" value="512" min="16" max="3000" step="16" style="width:80px"></label>
     </div>
     <div class="row">
+      <input type="file" id="attach" multiple hidden><button id="attachBtn" title="Attach text files: their text is added to your message, read here in the browser">Attach files</button>
       <button id="newChat">New chat</button>
       <button id="stop" disabled>Stop</button>
       <button id="send" class="primary" disabled>Send</button>

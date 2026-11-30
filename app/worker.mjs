@@ -2,15 +2,15 @@
 // browser's private storage (OPFS), loading, and generation. The page only draws.
 //
 // Messages in:  init | stored | download {id} | delete {id} | load {from: 'opfs', id} or {from: 'file', file}
-//               | generate {messages, thinking, sampling, maxTokens} | stop | reset
+//               (load also takes nCtx) | generate {messages, thinking, sampling, maxTokens} | stop | reset
 // Messages out: ready {build} | stored {models} | progress {phase, done, total} | downloaded {id} | loaded {...} | unloaded
-//               | token {text} | done {stats} | error {message}
+//               | prompt {done, total} | token {text} | done {stats} | error {message}
 import { Engine } from './engine.mjs';
 import { MODELS } from './models.mjs';
 import { Sha256 } from './sha256.mjs';
 import { renderQwen3, sample } from './chat.mjs';
 
-const N_CTX = 4096;
+let N_CTX = 8192;
 let engine = null, wasmModule = null, build = '', ctx = [], stopFlag = false, busy = false, stopIds = [];
 const post = (m) => self.postMessage(m);
 const tick = () => new Promise((r) => setTimeout(r, 0));   // lets a 'stop' message in between tokens
@@ -105,6 +105,7 @@ async function load(msg) {
     source = { size: f.size, async read(off, len) { return new Uint8Array(await f.slice(off, off + len).arrayBuffer()); } };
     label = f.name;
   }
+  N_CTX = [2048, 4096, 8192, 16384].includes(msg.nCtx) ? msg.nCtx : 8192;
   engine = await Engine.create(wasmModule);     // a fresh instance: memory from any earlier model is released
   const t0 = performance.now();
   const hp = await engine.loadModel(source, { nCtx: N_CTX, nBatch: 64, kvF16: true, policy: 0 },
@@ -119,15 +120,30 @@ async function load(msg) {
 async function generate({ messages, thinking, sampling, maxTokens }) {
   if (!engine) throw new Error('no model loaded');
   const prompt = engine.encodeParts(renderQwen3(messages, { thinking }));
-  if (prompt.length + maxTokens > N_CTX) throw new Error(`the conversation is ${prompt.length} tokens; with ${maxTokens} more it would not fit in ${N_CTX}. Start a new chat.`);
+  if (prompt.length + maxTokens > N_CTX)
+    throw new Error(`the conversation is ${prompt.length} tokens; with ${maxTokens} more it does not fit in the context of ${N_CTX} tokens. ` +
+      'Start a new chat, attach less, or load the model with a larger context.');
   // reuse the KV cache for the longest common prefix with what it already holds
   let keep = 0;
   while (keep < ctx.length && keep < prompt.length && ctx[keep] === prompt[keep]) keep++;
   if (keep === prompt.length) keep--;           // the last prompt token is run again for its logits
-  const t0 = performance.now();
-  let logits = engine.eval(prompt.slice(keep), keep, false);
+  // the prompt in chunks, so progress shows and Stop works during a long prompt
+  const t0 = performance.now(), CHUNK = 32;
+  let logits = null;
+  ctx = prompt.slice(0, keep);
+  for (let p = keep; p < prompt.length; p += CHUNK) {
+    const part = prompt.slice(p, Math.min(prompt.length, p + CHUNK));
+    logits = engine.eval(part, p, false);
+    for (const t of part) ctx.push(t);
+    if (prompt.length - keep > CHUNK) post({ type: 'prompt', done: ctx.length - keep, total: prompt.length - keep });
+    await tick();
+    if (stopFlag) {
+      post({ type: 'done', stats: { promptTokens: prompt.length, reused: keep, prefillSeconds: (performance.now() - t0) / 1000, tokens: 0, seconds: 0,
+        tokensPerSecond: 0, stopped: true, contextUsed: ctx.length, nCtx: N_CTX } });
+      return;
+    }
+  }
   const tPrefill = (performance.now() - t0) / 1000;
-  ctx = prompt.slice();
   const dec = engine.decoder();
   let n = 0;
   const t1 = performance.now();
@@ -146,7 +162,7 @@ async function generate({ messages, thinking, sampling, maxTokens }) {
   if (tail) post({ type: 'token', text: tail });
   const tGen = (performance.now() - t1) / 1000;
   post({ type: 'done', stats: { promptTokens: prompt.length, reused: keep, prefillSeconds: tPrefill, tokens: n, seconds: tGen,
-    tokensPerSecond: n / Math.max(tGen, 1e-9), stopped: stopFlag, contextUsed: ctx.length } });
+    tokensPerSecond: n / Math.max(tGen, 1e-9), stopped: stopFlag, contextUsed: ctx.length, nCtx: N_CTX } });
 }
 
 self.onmessage = async (e) => {

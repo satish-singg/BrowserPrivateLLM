@@ -17,11 +17,17 @@ Open that address in Chrome, Edge or Firefox on the same computer. The server an
 
 After the model is in the browser, the page makes no network requests: the conversation never leaves the tab.
 
+## Attaching files
+
+**Attach files** (or dropping files on the page) adds text files to the next message: plain text, Markdown, CSV, JSON, logs and source code, up to 2 MiB each. The browser reads them; nothing is uploaded. Each file goes into the message as a fenced block under its name, before the question (or "Summarise the attached file" when the question is empty), and the message shows which files it carried. Binary files (including PDF and Word, which need a text extractor) are refused with a message. A message that does not fit in the context is refused before anything runs, and its text and files are given back.
+
+The whole file has to fit in the context, and the prompt is read at the engine's prompt speed (with one thread, about 85 ms per token for Qwen3-0.6B on an 8-core Xeon, so a 3,000-token file takes about four minutes); the page shows the progress, and Stop works while the prompt is being read.
+
 ## Files
 
 | File | Role |
 | --- | --- |
-| `index.html`, `main.mjs` | The page: model setup, the chat view, Stop, New chat, settings |
+| `index.html`, `main.mjs` | The page: model setup, context size, the chat view, attachments, Stop, New chat, settings |
 | `worker.mjs` | Coordinator worker: engine, download and verification, loading, generation |
 | `engine.mjs` | JavaScript host of the WebAssembly engine ([runtime.md](runtime.md)), shared with the Node tests |
 | `chat.mjs` | The Qwen3 chat template and sampling |
@@ -31,7 +37,7 @@ After the model is in the browser, the page makes no network requests: the conve
 ## Behaviour
 
 - **Engine build.** The SIMD128 build when the browser supports it, otherwise scalar; one thread. The activation quantiser follows ggml's reference policy.
-- **Memory.** Context of 4,096 tokens with an fp16 KV cache: about 470 MiB of cache plus 610 MiB of weights, about 1.1 GiB of WebAssembly memory for Qwen3-0.6B.
+- **Context and memory.** Chosen before loading: 4,096, 8,192 (the default) or 16,384 tokens, with an fp16 KV cache of 112 KiB per token for Qwen3-0.6B. With the 610 MiB of weights that is about 1.1, 1.6 or 2.5 GiB of WebAssembly memory.
 - **Chat template.** `chat.mjs` renders Qwen3's template exactly (tested against the model's own Jinja template), including dropping the reasoning of earlier turns and the empty `<think></think>` block when "think first" is off. Control tokens are separate parts: text a user types, such as `<|im_start|>`, is tokenized as text and cannot open a new turn.
 - **KV cache reuse.** Each turn re-renders the conversation and computes only the tokens after the longest prefix the cache already holds. Because the template drops earlier reasoning, a turn after a reasoned answer recomputes that answer.
 - **Sampling.** Qwen3's recommended settings: with thinking, temperature 0.6, top-p 0.95, top-k 20; without, 0.7, 0.8, 20; or greedy. Generation stops at `<|im_end|>` or `<|endoftext|>`, at the token limit, at the context limit, or on Stop.

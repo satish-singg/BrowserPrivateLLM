@@ -7,6 +7,8 @@
   2. load from the browser's storage, chat two turns (the second reuses the KV cache), with thinking off
      and greedy sampling, and check that each turn ends with its statistics;
   3. reload the page: the stored model is still there; delete it;
+     attach a text file (it goes into the prompt; a binary file is refused; a message too long for the
+     context is refused and its text and file are given back);
   4. load the same model from a file the user picks, and chat once more;
   5. no errors on the page or in the console.
 
@@ -88,8 +90,10 @@ try:
         check("verified" in page.text_content("#storedRow"), "stored model verified by SHA-256")
 
         # 2. load from storage and chat two turns
+        page.select_option("#nCtx", "4096")
         page.get_by_role("button", name="Load", exact=True).click()
         page.wait_for_function("document.getElementById('modelInfo').textContent.includes('loaded in')", timeout=60000)
+        check("context 4096 tokens" in page.text_content("#modelInfo"), "the chosen context size is used")
         check("2 layers" in page.text_content("#modelInfo"), f"model loaded: {page.text_content('#modelInfo')}")
         page.select_option("#sampling", "greedy")
         page.fill("#maxTokens", "32")
@@ -98,6 +102,29 @@ try:
         check("32 tokens" in st1 and "32 tokens" in st2, f"two turns generated: [{st1}] [{st2}]")
         reused = int(st2.split("prompt ")[1].split(" tokens")[0]) - int(st2.split("(")[1].split(" computed")[0])
         check(reused > 0, f"second turn reused {reused} tokens of the KV cache")
+
+        # 2b. attach a text file: it goes into the prompt, the message shows it, the chip is cleared
+        notes = os.path.join(ROOT, "build", "tok", "attach_test.txt")
+        os.makedirs(os.path.dirname(notes), exist_ok=True)
+        open(notes, "w", encoding="utf-8").write("Meeting notes\n- ship the engine\n- test in Chrome and Firefox\n" * 20)
+        page.set_input_files("#attach", notes)
+        page.wait_for_function("document.querySelectorAll('#chips .chip').length === 1")
+        st_a = chat(page, "Summarise these notes", 3)
+        prompt_a = int(st_a.split("prompt ")[1].split(" tokens")[0])
+        check(prompt_a > 300 and page.locator("#chat .user").nth(2).text_content().startswith("Attached: attach_test.txt")
+              and page.locator("#chips .chip").count() == 0, f"attached file sent with the message (prompt {prompt_a} tokens)")
+        page.set_input_files("#attach", MODEL)   # binary: refused
+        page.wait_for_function("document.getElementById('err').textContent.includes('not a text file')")
+        check(page.locator("#chips .chip").count() == 0, "a binary file is refused as an attachment")
+        page.fill("#maxTokens", "16")   # too long for the context: the message and its files come back
+        page.evaluate("document.getElementById('maxTokens').value = 3000")
+        page.set_input_files("#attach", notes)
+        page.fill("#input", "again")
+        page.click("#send")
+        page.wait_for_function("document.getElementById('err').textContent.includes('does not fit')", timeout=30000)
+        check(page.input_value("#input") == "again" and page.locator("#chips .chip").count() == 1,
+              "a message that does not fit is refused and its text and file are restored")
+        page.locator("#chips .chip button").click()
 
         # 3. reload: still stored; delete
         page.reload()
