@@ -19,5 +19,9 @@
                                        // that is negative, Inf or NaN
 #define BPL_E_SCALE_OVERFLOW    (-15)  // an activation block's scale does not fit in fp16 (|x| > 8.3e6)
 #define BPL_E_FULL              (-16)  // the live-tensor registry is full
+#define BPL_E_UTF8              (-17)  // text is not well-formed UTF-8
+#define BPL_E_VOCAB             (-18)  // tokenizer vocabulary or merges are malformed or inconsistent
+#define BPL_E_SCRATCH           (-19)  // the scratch memory given is too small
+#define BPL_E_OUT_FULL          (-20)  // the output buffer is too small
 
 #endif

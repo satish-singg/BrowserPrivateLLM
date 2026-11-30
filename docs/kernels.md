@@ -31,6 +31,10 @@ Kernel preconditions: K a positive multiple of 32 and at most 2^20, `r0 <= r1 <=
 | -14 | `BPL_E_BAD_ACTIVATION` | Quantised activations that the quantiser cannot have produced: an int8 of -128, or a scale that is negative, Inf, NaN or not exactly an fp16 value |
 | -15 | `BPL_E_SCALE_OVERFLOW` | An activation block's scale does not fit in fp16 (\|x\| above about 8.3 million) |
 | -16 | `BPL_E_FULL` | The live-tensor registry (1,024 tensors) is full |
+| -17 | `BPL_E_UTF8` | Text is not well-formed UTF-8 (tokenizer) |
+| -18 | `BPL_E_VOCAB` | The tokenizer vocabulary or merges are malformed or inconsistent |
+| -19 | `BPL_E_SCRATCH` | The scratch memory given to the tokenizer is too small |
+| -20 | `BPL_E_OUT_FULL` | The tokenizer's output buffer is too small |
 
 ### Memory arena (`arena.h`)
 

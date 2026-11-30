@@ -1,0 +1,4 @@
+{
+  "about": "Turns llama.cpp's models/ggml-vocab-qwen2.gguf into the Qwen3 vocabulary as far as the committed fixture exercises it: Qwen3 shares Qwen2's 151,643 byte-level BPE tokens and merges and its first three added tokens, and adds <think> and </think> as non-special added tokens (GGUF type 4, USER_DEFINED).",
+  "tokens": {"151667": ["<think>", 4], "151668": ["</think>", 4]}
+}

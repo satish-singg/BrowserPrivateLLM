@@ -9,7 +9,9 @@ The first target model is Qwen3-0.6B. The kernels are C (`wasm_simd128.h` intrin
 - **Q8_0 kernel package.** Numerics that follow ggml exactly where ggml is exact: activations quantised with fp16 scales by any of the three quantisers in the pinned ggml, checked against ggml's own code. A checked API over unchecked fast kernels: every call validates bounds, alignment, overlap of every pair of buffers, activation values and the tensor descriptor, and only runs on tensors that were fully and correctly ingested. Scalar, SIMD128 and relaxed-SIMD builds, single-threaded and on shared memory, plus a native build. A persistent worker pool with validated partitions, cancellation while a job runs, failure detection and guarded per-worker stacks.
 - **Reference pipeline.** Pinned model files, a pinned llama.cpp build with a dump tool, an independent float64 Qwen3 on the dequantized weights checked against llama.cpp sub-layer by sub-layer, a GGUF inventory and a 2,213-string tokenizer corpus with Hugging Face oracle ids. Every step is recorded with the hashes of its inputs, scripts and outputs. It runs offline on a synthetic tiny Qwen3 model and, on a machine that reaches Hugging Face, on the real models.
 
-No model runs end to end yet: the tokenizer, GGUF reader, forward pass and browser app are the next phases. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`).
+- **Tokenizer.** Qwen2 / Qwen3 byte-level BPE in freestanding C, native and as a 67 KB WebAssembly module: added tokens, NFC and the pre-tokenizer exactly as the Hugging Face tokenizer applies them (Unicode tables generated from the versions it uses and checked against it on every code point), streaming UTF-8 decoding. It matches the Hugging Face ids on all 2,213 strings of the Qwen3 fixture.
+
+No model runs end to end yet: the GGUF reader, forward pass and browser app are the next phases. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`).
 
 The phases are in [docs/roadmap.md](docs/roadmap.md).
 
@@ -21,7 +23,7 @@ Needs Python 3. `00_setup.sh` installs the pinned Zig and, when the machine has 
 git clone https://github.com/satish-singg/BrowserPrivateLLM.git
 cd BrowserPrivateLLM
 bash scripts/00_setup.sh            # pinned Zig 0.17.1 into .venv/ (or .tools/zig/)
-bash scripts/05_test_node.sh        # builds every variant and runs every correctness test
+bash scripts/05_test_node.sh        # builds every kernel variant and runs the kernel tests
 bash scripts/07_bench.sh            # benchmarks, saved to benchmarks/results/
 ```
 
@@ -30,7 +32,10 @@ Reference data, on a machine that can reach huggingface.co:
 ```bash
 bash scripts/01_fetch_models.sh     # pinned GGUF and tokenizer files into models/, SHA-256 verified
 bash scripts/02_build_reference.sh  # pinned llama.cpp build, then reference/ for every enabled model
+bash scripts/06_test_tokenizer.sh   # tokenizer tests, including each fetched model's own vocabulary
 ```
+
+The tokenizer tests also run without the models (`02_build_reference.sh --tiny-only` provides what they need).
 
 Every script finds the project root from its own location, writes its log to `logs/`, is safe to re-run, resumes where it stopped and says when all its work is already finished.
 
@@ -39,11 +44,15 @@ Every script finds the project root from its own location, writes its log to `lo
 ```text
 BrowserPrivateLLM/
 ├── engine/kernels/        q8_0.c, fp16.h, status.h, arena.h (one source, five WebAssembly builds + native)
-├── tests/native/          test_kernels.c, test_arena_tu.c
+├── engine/tokenizer/      tokenizer.c, tokenizer.h, unicode_tables.h (generated)
+├── tests/native/          test_kernels.c, test_arena_tu.c, test_tokenizer.c
 ├── tests/node/            common.mjs, pool.mjs, pool_worker.mjs, test_*.mjs, bench_q8_0.mjs
-├── tests/reference/       test_fetch_models.py
-├── tools/reference/       fetch_models.py, bpl_reference.cpp + CMakeLists.txt, build_reference.py,
-│                          qwen3_numpy.py, gguf_inventory.py, tokenizer_corpus.py, make_tiny_qwen3.py, refbin.py
+├── tests/reference/       test_fetch_models.py, test_act_emulation.py
+├── tests/tokenizer/       qwen3_fixture.jsonl.gz (from the real-model reference run), qwen3_overlay.json
+├── tools/reference/       fetch_models.py, bpl_reference.cpp + CMakeLists.txt, build_reference.py, qwen3_model.py,
+│                          qwen3_layers.py, qwen3_numpy.py, ggml_emul.py, gguf_inventory.py, tokenizer_corpus.py,
+│                          tok_vectors.py, make_tiny_qwen3.py, refbin.py
+├── tools/unicode/         gen_unicode_tables.py
 ├── config/                models.json (pinned files), reference_prompts.json
 ├── .github/workflows/     test.yml
 ├── scripts/               lib.sh and the numbered scripts below
@@ -60,15 +69,17 @@ BrowserPrivateLLM/
 | `00_setup.sh` | Installs the pinned Zig inside the project, and Node.js 22 LTS into `.tools/node/` if no Node.js 18+ is present |
 | `01_fetch_models.sh` | Downloads the enabled entries of `config/models.json` with HTTP Range resumption; verifies size and SHA-256; `--only ID,...` and `--include-disabled` |
 | `02_build_reference.sh` | Fetches llama.cpp at the pinned commit, builds `bpl_reference` (system compiler or Zig), runs the tiny-model check, then produces `reference/` for each model; `--models ID,...`, `--threads N`, `--tiny-only` |
-| `03_build_engine.sh` | Builds the five WebAssembly variants into `build/`, with the exact compiler command next to each file; rebuilds only when sources, flags or the compiler change |
+| `03_build_engine.sh` | Builds the five WebAssembly kernel variants and `tokenizer.wasm` into `build/`, with the exact compiler command next to each file; rebuilds only when sources, flags or the compiler change |
 | `04_test_native.sh` | Builds and runs the native kernel tests, including a host in a separate translation unit; writes the fixture for the native-vs-WebAssembly parity test |
 | `05_test_node.sh` | Native tests, then parity, fp16, Q8_0 and thread tests in Node.js, the Q8_0 parity test against the pinned ggml (when `build/reference/` exists), then the offline fetcher test; exits non-zero on any failure |
+| `06_test_tokenizer.sh` | Tokenizer tests natively and as WebAssembly: Unicode tables against the oracle, lossy UTF-8, the committed Qwen3 fixture, the tiny model's fixture, and every fetched model on its own vocabulary |
 | `07_bench.sh` | Single-thread benchmark on every Qwen3-0.6B tensor shape (synthetic, and real tensors when the model is present), then 1-8 workers on a 272 MiB matrix |
 
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): engine, model runtimes, loading, job dispatch, threads, memory budget
 - [docs/kernels.md](docs/kernels.md): checked API, tensor lifecycle, layouts, builds and their numerical guarantees
+- [docs/tokenizer.md](docs/tokenizer.md): encoding steps, the Unicode data and its versions, memory, decoding
 - [docs/testing.md](docs/testing.md): every correctness gate, tolerance types and the benchmark method
 - [docs/reference-data.md](docs/reference-data.md): what phase 2 produces, file formats, how to run it
 - [docs/privacy.md](docs/privacy.md): what the app enforces, what it only observes, storage encryption, documents

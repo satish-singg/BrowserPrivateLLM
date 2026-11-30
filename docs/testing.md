@@ -1,6 +1,6 @@
 # Testing
 
-Every comparison uses a reference with the same weights, so quantisation error is never counted against the engine. Gates are checked on every output element, never on a sample, and each gate states which kind of tolerance it uses. `05_test_node.sh` runs everything below except the real-model reference run; `.github/workflows/test.yml` runs it on every push, plus the reference pipeline on the synthetic tiny model.
+Every comparison uses a reference with the same weights, so quantisation error is never counted against the engine. Gates are checked on every output element, never on a sample, and each gate states which kind of tolerance it uses. `05_test_node.sh` runs the kernel tests and `06_test_tokenizer.sh` the tokenizer tests; `.github/workflows/test.yml` runs both on every push, plus the reference pipeline on the synthetic tiny model. The real-model reference run is done by hand.
 
 ## Tolerance types
 
@@ -41,18 +41,29 @@ The thread tests run in Node.js workers. A smaller suite in real browsers (Chrom
   - **Flips.** A whole sub-layer carries one effect the stages do not: its projection input is float64 here and float32 in llama.cpp, and a last-bit difference can cross a quantisation boundary, changing one element's integer code by one step or a block's fp16 scale (Q8_0) by one step, which scales the whole block by about 1e-3. The report counts these code and scale flips for the worst row of each sub-layer, so every large row is accounted for.
   - **Sub-layer outputs are recorded, not subtracted.** The residual of Qwen3's first token holds values in the thousands, where float32 values are about 1e-3 apart, so a sub-layer output recovered as `l_out - ffn_inp` would carry that spacing as error. Before comparing, the script checks that llama.cpp's float32 residual adds reproduce bit for bit from the recorded tensors (`ffn_inp-i = attn_out-i + l_out-(i-1)`, `l_out-i = ffn_out-i + ffn_inp-i`), which shows that the recorded outputs are the ones llama.cpp added.
   - **Gate:** every row of every stage at most 1e-4; every row of every whole sub-layer at most 0.01, and, for sub-layers with at least 8 rows, the median over the rows at most 1e-4. A 0.1 % error in RoPE gives a median of 3.4e-3 and fails both.
-  - **Measured:** on the tiny models every stage agrees to at most 7e-7, and every whole sub-layer to about 1e-7 except one row at 3e-4, which is one fp16 scale flip. The real-model numbers are in `reference/<model id>/layers/*.json`. The same comparison without activation quantisation (1e-2 to 2e-1) is reported.
+  - **Measured:** on the tiny models every stage agrees to at most 7e-7, and every whole sub-layer to about 1e-7 except one row at 3e-4, which is one fp16 scale flip. On real Qwen3-0.6B (Q8_0 and Q4_K_M, all six prompts) every stage agrees to at most 2.5e-6; whole sub-layers have medians of about 1.6e-7, and every row above that (up to 2.7e-3) is accounted for by one code flip, with one scale flip in one case. The same comparison without activation quantisation (1e-2 to 2e-1) is reported.
 
 - **Whole-model passes (reported).** `qwen3_numpy.py` runs the whole model twice, exactly (float64 activations: the fp32-path reference) and with the activation quantisation emulated, and reports relative L2, KL, cosine, max difference and greedy agreement against llama.cpp on every stored row. These are not gated: over 28 layers, a float64-versus-float32 rounding difference flips individual quantised activations and the flips grow, so a whole-model distance cannot separate an implementation error from that growth (on real Qwen3-0.6B the emulated pass differs from llama.cpp by a relative L2 of 0.03 to 0.13). Non-finite values fail.
 - **The GGUF inventory** finds no unsupported version, bad alignment, duplicate name, misaligned, out-of-file, overlapping or wrongly sized tensor.
 - **The tokenizer comparison.** The Hugging Face tokenizer is the oracle: it is the tokenizer the model was trained with. A string on which llama.cpp disagrees is explained when llama.cpp gives the oracle's ids for the NFC-normalised text (the Hugging Face tokenizer normalises to NFC, llama.cpp does not); any other disagreement fails the gate. On the tiny model all 28 disagreements are NFD and random code-point inputs, all explained by NFC. The engine follows the oracle, NFC included.
+
+## Tokenizer tests (`06_test_tokenizer.sh`)
+
+Each fixture runs natively and as WebAssembly (`build/tokenizer.wasm`, `tests/node/test_tokenizer_wasm.mjs`); [tokenizer.md](tokenizer.md) describes the tokenizer.
+
+| Test | Reference | Gate |
+| --- | --- | --- |
+| Unicode tables | The oracle's own character classes and NFC normaliser | The generator agrees with the oracle on every code point and 1.13 million NFC cases, and its output equals the committed `unicode_tables.h` |
+| Lossy UTF-8 streaming | Python's `errors="replace"` decoding | 4,008 byte strings, most ill-formed, identical when fed whole, byte by byte and in two other chunkings |
+| Qwen3 fixture, committed | `tests/tokenizer/qwen3_fixture.jsonl.gz`: the 2,213 strings with the Hugging Face ids, from the real-model reference run | 2,213 / 2,213 ids exact, with and without special-token parsing, on llama.cpp's Qwen2 vocabulary with Qwen3's `<think>` and `</think>` laid over it (`tests/tokenizer/qwen3_overlay.json`; Qwen3 shares Qwen2's BPE tokens and merges); every case decodes, streamed token by token, to the oracle's NFC of the text; too little output space and scratch are refused; invalid UTF-8 is refused |
+| Tiny model | `reference/tokenizer/tiny-qwen3/fixture.jsonl` | The same gates on the tiny model's own vocabulary |
+| **Fetched models (phase 3 gate)** | `reference/tokenizer/<tokenizer id>/fixture.jsonl` | The same gates on each fetched chat model's own GGUF vocabulary (Qwen3-0.6B Q8_0 and Q4_K_M) |
 
 ## Engine gates (later phases)
 
 | What | Reference | Gate |
 | --- | --- | --- |
 | GGUF reader | `inventory.json` from gguf-py | Identical metadata, tensor names, types, shapes, offsets and sizes; malformed and truncated files refused with a clear message |
-| Tokenizer | `fixture.jsonl` (Hugging Face ids) | 2,213 / 2,213 exact, both with and without special-token parsing |
 | Q8-activation path (production) | llama.cpp `batch/*.bin`, same GGUF, f32 KV cache, quantiser policy from `summary.json` | 64/64 greedy tokens on every prompt; on every stored full-logit row relative L2 <= 1e-3 and `KL(P_llama || P_engine)` <= 1e-3 at temperature 1 |
 | fp32-activation path | `deq/*.npy` (float64 on dequantized weights) | Same scale-sensitive gates against an unquantised reference |
 | Q8-activation path, sub-layer by sub-layer | `layers/*.layers.bin` (llama.cpp's output of every sub-layer, its projection inputs and the residual stream around it) | Each engine sub-layer, run on llama.cpp's input, within the layer-local bounds above; localises any engine error to one operation |
