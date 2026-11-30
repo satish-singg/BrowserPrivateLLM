@@ -11,7 +11,7 @@ The first target model is Qwen3-0.6B. The kernels are C (`wasm_simd128.h` intrin
 
 - **Tokenizer.** Qwen2 / Qwen3 byte-level BPE in freestanding C, native and as a 67 KB WebAssembly module: added tokens, NFC and the pre-tokenizer exactly as the Hugging Face tokenizer applies them (Unicode tables generated from the versions it uses and checked against it on every code point), streaming UTF-8 decoding. It matches the Hugging Face ids on all 2,213 strings of the Qwen3 fixture.
 
-- **Native engine.** A validated GGUF reader and the Qwen3 runtime in freestanding C, following llama.cpp's arithmetic order; on the tiny test model it matches llama.cpp sub-layer by sub-layer to about 1e-7 and generates the same 64 greedy tokens on every prompt. Qwen3-0.6B Q8_0 is checked the same way on a machine with the model.
+- **Native engine.** A validated GGUF reader and the Qwen3 runtime in freestanding C, following llama.cpp's arithmetic order; on Qwen3-0.6B Q8_0 every operation matches llama.cpp to within 4.2e-6 given the same input, the embedding is bit-exact, and the whole model lands as close to llama.cpp as an independent float64 implementation does, with the same greedy tokens wherever llama.cpp's choice is not a near-tie.
 
 The model does not run in the browser yet: WebAssembly builds of the whole engine and the browser app are the next phases. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`).
 
