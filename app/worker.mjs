@@ -1,21 +1,28 @@
 // worker.mjs - the coordinator worker: it owns the WebAssembly engine, the model download into the
 // browser's private storage (OPFS), loading, and generation. The page only draws.
 //
-// Messages in:  init | stored | download {id} | delete {id} | load {from: 'opfs', id} or {from: 'file', file}
-//               (load also takes nCtx) | generate {messages, thinking, sampling, maxTokens} | stop | reset
-// Messages out: ready {build} | stored {models} | progress {phase, done, total} | downloaded {id} | loaded {...} | unloaded
-//               | prompt {done, total} | token {text} | done {stats} | error {message}
+// Every request carries an id (rid); every reply to it carries the same rid and the request's type as op.
+// Requests:  init | stored | download {id} | delete {id} | load {from: 'opfs', id} or {from: 'file', file}
+//            (load also takes nCtx) | generate {messages, thinking, sampling, maxTokens} | reset | stop
+// Replies:   ready {build} | stored {models} | progress {phase, done, total} | downloaded {id} | loaded {...}
+//            | unloaded | prompt {done, total} | token {text} | done {stats} | reset | error {message, stopped}
+//            and last, always: finished
+// One request runs at a time; another is refused with an error (and finished) while one runs. 'stop' is the
+// exception: it interrupts the running download, load or generation and is never answered itself.
 import { Engine } from './engine.mjs';
 import { MODELS } from './models.mjs';
 import { Sha256 } from './sha256.mjs';
 import { renderQwen3, sample } from './chat.mjs';
 
-let N_CTX = 8192;
-let engine = null, wasmModule = null, build = '', ctx = [], stopFlag = false, busy = false, stopIds = [];
-const post = (m) => self.postMessage(m);
-const tick = () => new Promise((r) => setTimeout(r, 0));   // lets a 'stop' message in between tokens
+const CONTEXTS = [2048, 4096, 8192, 16384];
+let nCtx = 8192;
+let engine = null, wasmModule = null, build = '', ctx = [], stopIds = [];
+let busy = false, stopFlag = false, abort = null, wake = null;
+const tick = () => new Promise((r) => setTimeout(r, 0));   // lets a 'stop' message in between steps
 
-async function init() {
+class Stopped extends Error { constructor(what) { super(`${what} stopped`); } }
+
+async function init(post) {
   for (const b of ['simd', 'scalar']) {      // SIMD128 when the browser supports it
     try {
       const bytes = await (await fetch(new URL(`../build/engine_${b}.wasm`, import.meta.url))).arrayBuffer();
@@ -27,9 +34,14 @@ async function init() {
   post({ type: 'ready', build });
 }
 
-async function opfsDir() { return navigator.storage.getDirectory(); }
+const opfsDir = () => navigator.storage.getDirectory();
+const catalog = (id) => {
+  const m = MODELS.find((x) => x.id === id);
+  if (!m) throw new Error(`unknown model ${id}`);
+  return m;
+};
 
-async function stored() {
+async function stored(post) {
   const dir = await opfsDir(), out = [];
   for (const m of MODELS) {
     let size = 0, verified = false;
@@ -40,9 +52,21 @@ async function stored() {
   post({ type: 'stored', models: out });
 }
 
+// Wait, but wake up at once on Stop.
+function pause(ms) {
+  return new Promise((r) => { const t = setTimeout(() => { wake = null; r(); }, ms); wake = () => { clearTimeout(t); wake = null; r(); }; });
+}
+
+// "bytes START-END/TOTAL" -> { start, total }, or null when absent or unreadable
+function contentRange(res) {
+  const m = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(res.headers.get('Content-Range') || '');
+  return m ? { start: +m[1], total: m[3] === '*' ? null : +m[3] } : null;
+}
+
 // Download into OPFS, resuming from what is already stored, then verify the SHA-256 of the whole file.
-async function download(id) {
-  const m = MODELS.find((x) => x.id === id);
+// A permanent HTTP error (4xx other than 408 and 429) fails at once; others are retried with backoff.
+async function download(post, id) {
+  const m = catalog(id);
   const dir = await opfsDir();
   try { await dir.removeEntry(`${id}.verified`); } catch { /* none */ }
   const fh = await dir.getFileHandle(`${id}.gguf`, { create: true });
@@ -52,32 +76,58 @@ async function download(id) {
     if (have > m.size) { h.truncate(0); have = 0; }
     for (let attempt = 0; have < m.size; attempt++) {
       if (attempt >= 20) throw new Error('the download keeps failing; check the connection and try again');
+      let reader = null;
       try {
-        const res = await fetch(m.url, have ? { headers: { Range: `bytes=${have}-` } } : {});
-        if (have && res.status !== 206) { h.truncate(0); have = 0; if (res.body) await res.body.cancel(); continue; }   // no resume: start over
+        abort = new AbortController();
+        const res = await fetch(m.url, { signal: abort.signal, ...(have ? { headers: { Range: `bytes=${have}-` } } : {}) });
+        if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+          if (res.body) await res.body.cancel();
+          const e = new Error(`the server refused the download (HTTP ${res.status}); the model URL may have changed`);
+          e.permanent = true;
+          throw e;
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const reader = res.body.getReader();
+        if (have && res.status !== 206) { if (res.body) await res.body.cancel(); h.truncate(0); have = 0; continue; }   // no resume: start over
+        if (res.status === 206) {
+          // when the range is visible (it may be hidden by CORS), it must start where the file ends
+          const cr = contentRange(res);
+          if (cr && (cr.start !== have || (cr.total !== null && cr.total !== m.size))) {
+            await res.body.cancel();
+            h.truncate(0); have = 0;
+            continue;
+          }
+        }
+        reader = res.body.getReader();
         for (;;) {
-          if (stopFlag) throw new Error('download stopped');
+          if (stopFlag) throw new Stopped('download');
           const { done, value } = await reader.read();
           if (done) break;
+          if (value.length > m.size - have) throw new Error(`the server sent more than the ${m.size} bytes of the model`);
           h.write(value, { at: have });
           have += value.length;
           post({ type: 'progress', phase: 'download', done: have, total: m.size });
         }
         h.flush();
       } catch (e) {
-        if (stopFlag) throw e;
-        await new Promise((r) => setTimeout(r, Math.min(30000, 1000 * 2 ** attempt)));
-      }
+        if (reader) { try { await reader.cancel(); } catch { /* already closed */ } }
+        h.flush();
+        if (stopFlag) throw new Stopped('download');
+        if (e.permanent) throw e;
+        if (/more than the/.test(e.message)) { h.truncate(0); throw new Error(`${e.message}; the partial file was removed`); }
+        await pause(Math.min(30000, 1000 * 2 ** attempt));
+        if (stopFlag) throw new Stopped('download');
+      } finally { abort = null; }
     }
-    if (have !== m.size) throw new Error(`downloaded ${have} bytes, expected ${m.size}`);
     // verify
     const sha = new Sha256(), chunk = new Uint8Array(8 << 20);
     for (let off = 0; off < m.size; off += chunk.length) {
-      const n = h.read(chunk, { at: off });
-      sha.update(n === chunk.length ? chunk : chunk.subarray(0, n));
+      const want = Math.min(chunk.length, m.size - off);
+      const n = h.read(chunk.subarray(0, want), { at: off });
+      if (n !== want) throw new Error(`reading the stored model failed at byte ${off}`);
+      sha.update(chunk.subarray(0, n));
       post({ type: 'progress', phase: 'verify', done: off + n, total: m.size });
+      if (stopFlag) throw new Stopped('verification');
+      await tick();
     }
     const got = sha.hex();
     if (got !== m.sha256) { h.truncate(0); throw new Error(`the downloaded file does not have the pinned SHA-256 (got ${got.slice(0, 16)}...); it was removed`); }
@@ -87,41 +137,52 @@ async function download(id) {
   post({ type: 'downloaded', id });
 }
 
-let openHandle = null;
-async function load(msg) {
-  if (openHandle) { openHandle.close(); openHandle = null; }
-  let source, label;
+// Loading replaces the current model: the old one is dropped first, and after a failure none is loaded.
+// The whole model is copied into WebAssembly memory, so the file is closed again when loading ends.
+async function load(post, msg) {
+  if (engine) { engine = null; ctx = []; post({ type: 'unloaded' }); }
+  let source, label, close = () => {};
   if (msg.from === 'opfs') {
-    const m = MODELS.find((x) => x.id === msg.id);
+    const m = catalog(msg.id);
     const dir = await opfsDir();
     const marker = await (await (await dir.getFileHandle(`${msg.id}.verified`)).getFile()).text();
     if (marker !== m.sha256) throw new Error('the stored model is not verified; download it again');
-    openHandle = await (await dir.getFileHandle(`${msg.id}.gguf`)).createSyncAccessHandle();
-    const h = openHandle;
-    source = { size: h.getSize(), async read(off, len) { const b = new Uint8Array(len); h.read(b, { at: off }); return b; } };
+    const h = await (await dir.getFileHandle(`${msg.id}.gguf`)).createSyncAccessHandle();
+    close = () => h.close();
+    if (h.getSize() !== m.size) { close(); throw new Error(`the stored model is ${h.getSize()} bytes, expected ${m.size}; download it again`); }
+    source = { size: m.size, async read(off, len) { const b = new Uint8Array(len); const n = h.read(b, { at: off }); return n === len ? b : b.subarray(0, n); } };
     label = m.name;
-  } else {
+  } else if (msg.from === 'file' && msg.file instanceof Blob) {
     const f = msg.file;
     source = { size: f.size, async read(off, len) { return new Uint8Array(await f.slice(off, off + len).arrayBuffer()); } };
     label = f.name;
-  }
-  N_CTX = [2048, 4096, 8192, 16384].includes(msg.nCtx) ? msg.nCtx : 8192;
-  engine = await Engine.create(wasmModule);     // a fresh instance: memory from any earlier model is released
-  const t0 = performance.now();
-  const hp = await engine.loadModel(source, { nCtx: N_CTX, nBatch: 64, kvF16: true, policy: 0 },
-    (done, total) => post({ type: 'progress', phase: 'load', done, total }));
-  engine.initTokenizer();
-  stopIds = ['<|im_end|>', '<|endoftext|>'].map((t) => engine.tokenId(t)).filter((x) => x >= 0);
-  if (!stopIds.length) throw new Error('this model has no <|im_end|> token; it is not a Qwen3 chat model');
-  ctx = [];
-  post({ type: 'loaded', name: label, hp, build, seconds: (performance.now() - t0) / 1000, nCtx: N_CTX, memoryMiB: engine.mem.buffer.byteLength / 2 ** 20 });
+  } else throw new Error('load needs {from: "opfs", id} or {from: "file", file}');
+  try {
+    const want = CONTEXTS.includes(msg.nCtx) ? msg.nCtx : 8192;
+    const e = await Engine.create(wasmModule);     // a fresh instance: memory from any earlier model is released
+    const t0 = performance.now();
+    let next = 0;
+    const hp = await e.loadModel(source, { nCtx: want, nBatch: 64, kvF16: true, policy: 0 }, async (done, total) => {
+      post({ type: 'progress', phase: 'load', done, total });
+      if (done >= next) { next = done + (32 << 20); await tick(); }     // reading OPFS never yields by itself; let Stop in
+      if (stopFlag) throw new Stopped('loading');
+    });
+    e.initTokenizer();
+    const ids = ['<|im_end|>', '<|endoftext|>'].map((t) => e.tokenId(t)).filter((x) => x >= 0);
+    if (!ids.length) throw new Error('this model has no <|im_end|> token; it is not a Qwen3 chat model');
+    engine = e; stopIds = ids; nCtx = hp.nCtx; ctx = [];
+    post({ type: 'loaded', name: label, hp, build, seconds: (performance.now() - t0) / 1000, nCtx, requestedCtx: want,
+      memoryMiB: e.mem.buffer.byteLength / 2 ** 20 });
+  } finally { close(); }
 }
 
-async function generate({ messages, thinking, sampling, maxTokens }) {
+async function generate(post, { messages, thinking, sampling, maxTokens }) {
   if (!engine) throw new Error('no model loaded');
-  const prompt = engine.encodeParts(renderQwen3(messages, { thinking }));
-  if (prompt.length + maxTokens > N_CTX)
-    throw new Error(`the conversation is ${prompt.length} tokens; with ${maxTokens} more it does not fit in the context of ${N_CTX} tokens. ` +
+  if (!Array.isArray(messages) || !messages.length) throw new Error('generate needs messages');
+  maxTokens = Math.max(1, Math.min(nCtx, maxTokens | 0 || 512));
+  const prompt = engine.encodeParts(renderQwen3(messages, { thinking: !!thinking }));
+  if (prompt.length + maxTokens > nCtx)
+    throw new Error(`the conversation is ${prompt.length} tokens; with ${maxTokens} more it does not fit in the context of ${nCtx} tokens. ` +
       'Start a new chat, attach less, or load the model with a larger context.');
   // reuse the KV cache for the longest common prefix with what it already holds
   let keep = 0;
@@ -131,6 +192,7 @@ async function generate({ messages, thinking, sampling, maxTokens }) {
   const t0 = performance.now(), CHUNK = 32;
   let logits = null;
   ctx = prompt.slice(0, keep);
+  const stats = (extra) => ({ promptTokens: prompt.length, reused: keep, contextUsed: ctx.length, nCtx, ...extra });
   for (let p = keep; p < prompt.length; p += CHUNK) {
     const part = prompt.slice(p, Math.min(prompt.length, p + CHUNK));
     logits = engine.eval(part, p, false);
@@ -138,8 +200,7 @@ async function generate({ messages, thinking, sampling, maxTokens }) {
     if (prompt.length - keep > CHUNK) post({ type: 'prompt', done: ctx.length - keep, total: prompt.length - keep });
     await tick();
     if (stopFlag) {
-      post({ type: 'done', stats: { promptTokens: prompt.length, reused: keep, prefillSeconds: (performance.now() - t0) / 1000, tokens: 0, seconds: 0,
-        tokensPerSecond: 0, stopped: true, contextUsed: ctx.length, nCtx: N_CTX } });
+      post({ type: 'done', stats: stats({ prefillSeconds: (performance.now() - t0) / 1000, tokens: 0, seconds: 0, tokensPerSecond: 0, stopped: true }) });
       return;
     }
   }
@@ -148,41 +209,55 @@ async function generate({ messages, thinking, sampling, maxTokens }) {
   let n = 0;
   const t1 = performance.now();
   while (n < maxTokens) {
-    const t = sample(logits, sampling);
+    const t = sample(logits, sampling || { greedy: true });
     if (stopIds.includes(t)) break;
     const text = dec.push(t);
     if (text) post({ type: 'token', text });
     ctx.push(t); n++;
     await tick();
     if (stopFlag) break;
-    if (ctx.length >= N_CTX) break;
+    if (ctx.length >= nCtx) break;
     logits = engine.eval([t], ctx.length - 1, false);
   }
   const tail = dec.finish();
   if (tail) post({ type: 'token', text: tail });
   const tGen = (performance.now() - t1) / 1000;
-  post({ type: 'done', stats: { promptTokens: prompt.length, reused: keep, prefillSeconds: tPrefill, tokens: n, seconds: tGen,
-    tokensPerSecond: n / Math.max(tGen, 1e-9), stopped: stopFlag, contextUsed: ctx.length, nCtx: N_CTX } });
+  post({ type: 'done', stats: stats({ prefillSeconds: tPrefill, tokens: n, seconds: tGen, tokensPerSecond: n / Math.max(tGen, 1e-9), stopped: stopFlag }) });
 }
 
+async function remove(post, id) {
+  catalog(id);
+  const dir = await opfsDir();
+  for (const suffix of ['.gguf', '.verified']) { try { await dir.removeEntry(id + suffix); } catch { /* none */ } }
+  await stored(post);
+}
+
+const HANDLERS = {
+  init: (post) => init(post),
+  stored: (post) => stored(post),
+  download: async (post, msg) => { await download(post, msg.id); await stored(post); },
+  delete: (post, msg) => remove(post, msg.id),
+  load: (post, msg) => load(post, msg),
+  generate: (post, msg) => generate(post, msg),
+  reset: async (post) => { ctx = []; post({ type: 'reset' }); },
+};
+
 self.onmessage = async (e) => {
-  const msg = e.data;
-  if (msg.type === 'stop') { stopFlag = true; return; }
-  if (msg.type === 'reset') { ctx = []; return; }
-  if (busy) { post({ type: 'error', message: 'busy: wait for the current task or press Stop' }); return; }
+  const msg = e.data || {};
+  const post = (m) => self.postMessage({ ...m, rid: msg.rid, op: msg.type });
+  if (msg.type === 'stop') {
+    stopFlag = true;
+    if (abort) abort.abort();
+    if (wake) wake();
+    return;
+  }
+  const run = HANDLERS[msg.type];
+  if (!run) { post({ type: 'error', message: `unknown request ${JSON.stringify(msg.type)}` }); post({ type: 'finished' }); return; }
+  if (busy) { post({ type: 'error', message: 'busy: wait for the current task or press Stop' }); post({ type: 'finished' }); return; }
   busy = true; stopFlag = false;
   try {
-    if (msg.type === 'init') await init();
-    else if (msg.type === 'stored') await stored();
-    else if (msg.type === 'download') { await download(msg.id); await stored(); }
-    else if (msg.type === 'delete') {
-      if (openHandle) { openHandle.close(); openHandle = null; engine = null; post({ type: 'unloaded' }); }
-      const dir = await opfsDir();
-      for (const suffix of ['.gguf', '.verified']) { try { await dir.removeEntry(msg.id + suffix); } catch { /* none */ } }
-      await stored();
-    } else if (msg.type === 'load') await load(msg);
-    else if (msg.type === 'generate') await generate(msg);
+    await run(post, msg);
   } catch (err) {
-    post({ type: 'error', message: err.message || String(err) });
-  } finally { busy = false; }
+    post({ type: 'error', message: err.message || String(err), stopped: err instanceof Stopped });
+  } finally { busy = false; post({ type: 'finished' }); }
 };

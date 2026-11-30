@@ -4,6 +4,8 @@
 # it has been fetched and its reference run is done.
 #   * GGUF reader: every key, array and tensor identical to inventory.json; the tiny files also fuzzed
 #     (every header prefix and truncation, 20,000 corrupted headers) with undefined-behaviour traps on;
+#   * runtime robustness on the tiny model: hostile metadata, a context above the trained one, a non-finite
+#     weight, stale and invalid handles;
 #   * layer-local: every engine sub-layer on llama.cpp's own input, per prompt (the strict check);
 #   * the same runs on the WebAssembly engine (app/engine.mjs in Node): the scalar build bit-identical to
 #     the native engine, the SIMD build layer-local and whole-model within the gates;
@@ -100,6 +102,9 @@ for entry in "${MODELS[@]}"; do
     bash -c "'$OUT/test_gguf' dump '$gguf' '$OUT/results/$mid/gguf.tsv' && '$PY' '$BPL_ROOT/tools/reference/check_gguf_reader.py' '$LLAMA_DIR' '$OUT/results/$mid/gguf.tsv' '$ref/inventory.json'"
   if [[ "$mid" == tiny-* ]]; then
     step "$mid/fuzz" "GGUF reader fuzz" "$gguf" -- "$OUT/test_gguf" fuzz "$gguf"
+  fi
+  if [[ "$mid" == tiny-qwen3 ]]; then
+    step "$mid/robust" "runtime robustness" "$gguf" -- "$OUT/test_qwen3" robust "$gguf"
   fi
   if ! reason="$("$OUT/test_qwen3" check "$gguf")"; then
     echo "  runtime: not supported yet ($reason); skipped"; continue

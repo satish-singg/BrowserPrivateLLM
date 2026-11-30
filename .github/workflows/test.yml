@@ -38,3 +38,5 @@ jobs:
       - run: bash scripts/06_test_tokenizer.sh
       - run: bash scripts/08_test_model.sh
       - run: bash scripts/10_test_app.sh
+        env:
+          BPL_REQUIRE_BROWSER: "1"

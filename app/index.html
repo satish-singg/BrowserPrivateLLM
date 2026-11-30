@@ -53,7 +53,7 @@
       </select></label>
       <span class="muted">applies when a model is loaded</span>
     </div>
-    <div id="progressBox" hidden style="margin-top:10px"><div class="muted" id="progressText"></div><progress id="progress" max="1" value="0"></progress></div>
+    <div id="progressBox" hidden style="margin-top:10px"><div class="row"><span class="muted" id="progressText"></span><button id="cancel" hidden>Cancel</button></div><progress id="progress" max="1" value="0"></progress></div>
     <div class="muted" id="modelInfo" style="margin-top:8px"></div>
     <div class="err" id="err"></div>
   </section>
@@ -70,13 +70,13 @@
       <label class="muted">max tokens <input type="number" id="maxTokens" value="512" min="16" max="3000" step="16" style="width:80px"></label>
     </div>
     <div class="row">
-      <input type="file" id="attach" multiple hidden><button id="attachBtn" title="Attach text files: their text is added to your message, read here in the browser">Attach files</button>
+      <input type="file" id="attach" multiple hidden><button id="attachBtn" title="Attach text files (UTF-8, up to 2 MiB each, 4 MiB and 16 files in all): read here in the browser and added to your message">Attach files</button>
       <button id="newChat">New chat</button>
       <button id="stop" disabled>Stop</button>
       <button id="send" class="primary" disabled>Send</button>
     </div>
   </div>
-  <div class="muted" style="margin-top:4px">Everything runs in this tab. After the model is stored, nothing you type leaves this computer.</div>
+  <div class="muted" style="margin-top:4px">Everything runs in this tab. After the model is stored, nothing you type or attach leaves this computer: attached text files are read here and added to your message.</div>
 </div></footer>
 <script type="module" src="main.mjs"></script>
 </body>

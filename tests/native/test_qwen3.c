@@ -1,5 +1,7 @@
 // test_qwen3.c - the Qwen3 runtime against llama.cpp's reference data (reference/<model id>/).
 //   test_qwen3 check    MODEL.gguf      exit 0 if the runtime supports the model, else 3 and the reason
+//   test_qwen3 robust   TINY.gguf       hostile metadata, a context above the trained one, a non-finite
+//                                       weight, stale and invalid handles: all refused safely
 //   test_qwen3 layers   MODEL.gguf LAYERS.bin BATCH.bin POLICY
 //       every sub-layer of the engine on llama.cpp's own input to it (layer-local), as
 //       tools/reference/qwen3_layers.py does for the float64 reference; exit 1 outside the bounds
@@ -282,6 +284,76 @@ static int run_generate(const char *model, const char *refp, const char *pol, co
     return 0;
 }
 
+// Find a metadata key in a GGUF buffer and return the offset of its value (after the type), or 0.
+static size_t key_value(const unsigned char *b, size_t n, const char *key) {
+    size_t kl = strlen(key);
+    for (size_t i = 8; i + 8 + kl + 4 < n; i++)
+        if (!memcmp(b + i + 8, key, kl) && b[i] == (unsigned char) kl && !b[i + 1]) return i + 8 + kl + 4;
+    return 0;
+}
+
+static int plan_rc(const unsigned char *h, size_t n, uint32_t n_ctx, const char **why) {
+    uint64_t mb = bpl_gguf_mem_bytes(h, n), need, bytes;
+    void *gm = amalloc(mb);
+    bpl_gguf g;
+    int rc = bpl_gguf_parse(&g, h, n, n, gm, mb, &need);
+    if (rc) { *why = bpl_gguf_error(&g); free(gm); return rc; }
+    bpl_qwen3_opts o = {n_ctx, 8, 0, 0};
+    rc = bpl_qwen3_plan(&g, &o, &bytes, why);
+    free(gm);
+    return rc;
+}
+
+// Hardening of the runtime against hostile files and misuse, on the tiny model.
+static int run_robust(const char *path) {
+    size_t n; unsigned char *b = slurp(path, &n), *c = malloc(n);
+    int fails = 0; const char *why = "";
+    #define EXPECT(cond, what) do { int ok_ = (cond); printf("%s  %s\n", ok_ ? "PASS" : "FAIL", what); if (!ok_) fails++; } while (0)
+    EXPECT(plan_rc(b, n, 32768, &why) == BPL_OK, "the tiny model plans at its trained context (32,768)");
+    EXPECT(plan_rc(b, n, 32769, &why) == BPL_E_RANGE, "a context above the trained one is refused");
+    size_t v;
+    memcpy(c, b, n); v = key_value(c, n, "qwen3.embedding_length");
+    c[v] = 0xFF; c[v + 1] = 0xFF; c[v + 2] = 0xFF; c[v + 3] = 0x7F;
+    EXPECT(v && plan_rc(c, n, 64, &why) == BPL_E_GGUF, "a width of 2^31 is refused before any size is computed");
+    memcpy(c, b, n); v = key_value(c, n, "qwen3.attention.head_count_kv");
+    c[v] = 0; c[v + 1] = 0; c[v + 2] = 1; c[v + 3] = 0;
+    EXPECT(v && plan_rc(c, n, 64, &why) == BPL_E_GGUF, "more KV heads than heads is refused");
+    memcpy(c, b, n); v = key_value(c, n, "qwen3.attention.key_length");
+    if (v) c[v - 4 - strlen("qwen3.attention.key_length") + strlen("qwen3.")] = 'X';   // rename the key: the head size is then missing
+    EXPECT(v && plan_rc(c, n, 64, &why) == BPL_E_UNSUPPORTED && strstr(why, "key_length"), "a missing head size (attention.key_length) is refused");
+
+    // a non-finite F32 weight makes the model permanently unusable
+    bpl_qwen3_opts o = {64, 8, 0, 0};
+    uint64_t mb = bpl_gguf_mem_bytes(b, n), need, bytes;
+    void *gm = amalloc(mb);
+    bpl_gguf g;
+    bpl_gguf_parse(&g, b, n, n, gm, mb, &need);
+    bpl_qwen3_plan(&g, &o, &bytes, &why);
+    uint8_t *mem = amalloc(bytes);
+    bpl_arena_set(mem, bytes);
+    bpl_qwen3 *m;
+    bpl_qwen3_create(mem, bytes, &g, &o, &m, &why);
+    uint32_t sb; uint8_t *stage = bpl_qwen3_stage(m, &sb);
+    int bad_rc = 0, after_rc = 0;
+    for (uint32_t i = 0; i < bpl_qwen3_n_weights(m); i++) {
+        uint64_t off, nbytes; const char *name;
+        bpl_qwen3_weight(m, i, &off, &nbytes, &name);
+        memcpy(stage, b + off, nbytes);
+        if (!strcmp(name, "output_norm.weight")) { float inf = 1.0f / 0.0f; memcpy(stage + 8, &inf, 4); }
+        int rc = bpl_qwen3_ingest(m, i, (uint32_t) nbytes);
+        if (!strcmp(name, "output_norm.weight")) bad_rc = rc; else if (bad_rc && !after_rc) after_rc = rc;
+    }
+    EXPECT(bad_rc == BPL_E_NONFINITE_INPUT && after_rc == BPL_E_STATE && !bpl_qwen3_ready(m), "an Inf in an F32 weight fails the model; later ingests are refused and it never becomes ready");
+    int32_t tok = 1; float lg[400];
+    EXPECT(bpl_qwen3_eval(m, &tok, 1, 0, lg, 0) == BPL_E_STATE, "a failed model refuses eval");
+    bpl_qwen3_destroy(m);
+    EXPECT(!bpl_qwen3_ready(m) && bpl_qwen3_n_weights(m) == 0 && bpl_qwen3_hp(m) == NULL && bpl_qwen3_eval(m, &tok, 1, 0, lg, 0) == BPL_E_STATE &&
+           bpl_qwen3_ingest(m, 0, 1) == BPL_E_STATE, "a destroyed handle fails safely in every call");
+    EXPECT(!bpl_qwen3_ready((const bpl_qwen3 *) (mem + 8)) && bpl_qwen3_n_weights((const bpl_qwen3 *) (mem + 64)) == 0, "a pointer that is not a model fails safely");
+    printf("runtime robustness: %s\n", fails ? "FAILED" : "all checks passed");
+    return fails ? 1 : 0;
+}
+
 // Whether the runtime supports this model: exit 0, or 3 with the reason on stdout.
 static int run_check(const char *path) {
     size_t n; unsigned char *h = slurp(path, &n);
@@ -297,6 +369,7 @@ static int run_check(const char *path) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "check")) return run_check(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "robust")) return run_robust(argv[2]);
     if (argc == 6 && !strcmp(argv[1], "layers")) return run_layers(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 8 && !strcmp(argv[1], "generate")) return run_generate(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
     fprintf(stderr, "usage: test_qwen3 layers MODEL LAYERS.bin BATCH.bin POLICY | generate MODEL REF.bin POLICY f32|f16 batch|single OUT.json\n");

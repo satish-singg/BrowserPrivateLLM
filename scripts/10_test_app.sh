@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # 10_test_app.sh - tests the browser app: its pure logic in Node (SHA-256, the Qwen3 chat template against
 # the model's own Jinja template, sampling), then the whole app in headless Chrome with the tiny model
-# (download with a resume and SHA-256 check into the browser's storage, load, two chat turns reusing the
-# KV cache, reload, delete, load from a picked file). Needs scripts/02_build_reference.sh --tiny-only
+# (CSP, download with a 404 and a resume and SHA-256 check into the browser's storage, load, chat turns
+# reusing the KV cache, attachments and their limits, Stop while the prompt is read, reload, delete, a
+# failed load, load from a picked file). Without Chrome the browser part is skipped, unless
+# BPL_REQUIRE_BROWSER=1 (as in CI), which makes that a failure. Needs scripts/02_build_reference.sh --tiny-only
 # (tiny model, Python packages, llama.cpp) and Google Chrome or Chromium; installs the Playwright Python
 # package into .venv on first use (it drives the installed Chrome; no browser download).
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
@@ -22,7 +24,11 @@ for c in google-chrome google-chrome-stable chromium chromium-browser; do
   if command -v "$c" >/dev/null 2>&1; then CHROME="$(command -v "$c")"; break; fi
 done
 if [[ -z "$CHROME" ]]; then
-  echo "[10_test_app] no Chrome or Chromium found: the in-browser test was skipped"
+  if [[ "${BPL_REQUIRE_BROWSER:-0}" == 1 ]]; then
+    echo "[10_test_app] FAILED: no Chrome or Chromium found and BPL_REQUIRE_BROWSER=1"
+    exit 1
+  fi
+  echo "[10_test_app] no Chrome or Chromium found: the in-browser test was skipped (set BPL_REQUIRE_BROWSER=1 to make this a failure)"
   exit 0
 fi
 "$PY" -c "import playwright" 2>/dev/null || { echo "[10_test_app] Installing the Playwright Python package"; "$BPL_VENV/bin/pip" install -q "playwright==1.65.2"; }

@@ -2,6 +2,12 @@
 
 The claim the app makes, in these words: **after the model is downloaded, prompts, answers and documents are processed on this device and the app sends them nowhere.** The app shows which browser protections are active, so the claim can be checked rather than trusted. What it can show is limited to what the app controls and observes: no application requests observed in the tested offline configuration, not a device-wide audit.
 
+## Status
+
+The app today: everything runs in the tab; the model download goes only to the pinned Hugging Face URL and is verified by SHA-256; attached text files are read in the browser; the local server (`tools/serve_app.py`) sends a Content-Security-Policy on every response that limits connections to the app's own server and Hugging Face ([app.md](app.md#running-it)), checked by the browser test. Chats are kept in memory only and are gone when the tab closes.
+
+Planned and described below as the design: `Connection-Allowlist`, the service worker with the offline switch, the network ledger, stored and encrypted chat history, KV snapshots, and PDF parsing with retrieval.
+
 ## What is enforced, and where
 
 | Layer | What it does | Limit |

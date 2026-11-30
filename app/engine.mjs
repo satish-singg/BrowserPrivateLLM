@@ -49,12 +49,19 @@ export class Engine {
   release(m) { this.top = m; }
 
   // ---- model
-  // opts: { nCtx, nBatch, kvF16, policy (0 ggml_ref, 1 x86, 2 arm) }; onProgress(doneBytes, totalBytes)
+  // opts: { nCtx, nBatch, kvF16, policy (0 ggml_ref, 1 x86, 2 arm) }; onProgress(doneBytes, totalBytes).
+  // nCtx is lowered to the model's trained context when it is longer (the result says which was used).
+  // Every read must return exactly the bytes asked for; a short read is an I/O error.
   async loadModel(source, opts, onProgress = () => {}) {
     const x = this.x;
+    const read = async (off, len) => {
+      const b = await source.read(off, len);
+      if (!b || b.length !== len) throw new EngineError(`reading the model file failed: ${b ? b.length : 0} of ${len} bytes at offset ${off}`);
+      return b;
+    };
     // header, read in growing pieces
     let have = Math.min(source.size, 1 << 20);
-    let hdr = this.put(await source.read(0, have));
+    let hdr = this.put(await read(0, have));
     const g = this.alloc(256, 8), needp = this.alloc(8, 8);
     const memBytes = Number(x.bpl_gguf_mem_bytes(hdr, BigInt(have)));
     if (!memBytes) throw new EngineError('not a GGUF file this engine reads (magic, version or counts)');
@@ -64,13 +71,15 @@ export class Engine {
       if (rc === 0) break;
       if (rc !== NEED_MORE) throw new EngineError(`GGUF: ${this.str(x.bpl_gguf_error(g))}`);
       const need = Number(this.dv.getBigUint64(needp, true));
-      const more = await source.read(have, need - have);
+      const more = await read(have, need - have);
       const nh = this.alloc(need, 8);
       this.u8.copyWithin(nh, hdr, hdr + have);
       this.u8.set(more, nh + have);
       hdr = nh; have = need;
     }
     this.gguf = g;
+    const ctxp = this.alloc(4, 4);
+    if (x.bpl_gguf_get_u32(g, this.cstr('qwen3.context_length'), ctxp) === 0) opts = { ...opts, nCtx: Math.min(opts.nCtx, this.dv.getUint32(ctxp, true)) };
     // plan and create
     const o = this.alloc(16, 8), whyp = this.alloc(4, 4), bytesp = this.alloc(8, 8);
     [opts.nCtx, opts.nBatch, opts.kvF16 ? 1 : 0, opts.policy].forEach((v, i) => this.dv.setUint32(o + 4 * i, v, true));
@@ -92,17 +101,17 @@ export class Engine {
       const off = Number(this.dv.getBigUint64(offp, true)), nb = Number(this.dv.getBigUint64(nbp, true));
       for (let d = 0; d < nb;) {
         const k = Math.min(sb, nb - d);
-        this.u8.set(await source.read(off + d, k), stage);
+        this.u8.set(await read(off + d, k), stage);
         rc = x.bpl_qwen3_ingest(m, i, k);
         if (rc) throw new EngineError(`loading ${this.str(this.dv.getUint32(namep, true))} failed (status ${rc})`);
         d += k; done += k;
       }
-      onProgress(done, total);
+      await onProgress(done, total);   // may throw to cancel the load
     }
     if (!x.bpl_qwen3_ready(m)) throw new EngineError('model incomplete after loading every weight');
     this.model = m;
     const hp = x.bpl_qwen3_hp(m), u = (k) => this.dv.getUint32(hp + 4 * k, true);
-    this.hp = { nEmbd: u(0), nLayer: u(1), nHead: u(2), nHeadKv: u(3), headDim: u(4), nFf: u(5), nVocab: u(6), nCtxTrain: u(7), tied: u(8) };
+    this.hp = { nEmbd: u(0), nLayer: u(1), nHead: u(2), nHeadKv: u(3), headDim: u(4), nFf: u(5), nVocab: u(6), nCtxTrain: u(7), tied: u(8), nCtx: opts.nCtx };
     this.opts = opts;
     this.ioMark = this.mark();
     return this.hp;

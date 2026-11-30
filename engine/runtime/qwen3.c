@@ -28,7 +28,7 @@ typedef struct {
 } wt;
 
 struct bpl_qwen3 {
-    u32 magic, n_w, stage_bytes, n_carry, carry_w, ready;
+    u32 magic, n_w, stage_bytes, n_carry, carry_w, failed;   // failed: an ingest error made the model unusable
     bpl_qwen3_hparams hp;
     bpl_qwen3_opts o;
     wt *w;
@@ -94,13 +94,18 @@ static int read_hparams(const bpl_gguf *g, bpl_qwen3_hparams *hp, const char **w
         return rc;
     hp->rope_base = 10000.0f;
     if ((rc = kv_f32(g, "rope.freq_base", &hp->rope_base, 0, w))) return rc;
-    if (!hp->n_embd || !hp->n_layer || !hp->n_head || !hp->n_head_kv || !hp->n_ff || hp->n_layer > 1024)
-        return why(w, BPL_E_GGUF, "a model dimension is zero or too large", 0, 0);
+    // the shapes Qwen3 models use, with room to spare; anything larger is refused before any size is computed
+    if (!hp->n_embd || hp->n_embd > 65536 || !hp->n_layer || hp->n_layer > 512 || !hp->n_head || hp->n_head > 1024 ||
+        !hp->n_head_kv || hp->n_head_kv > hp->n_head || !hp->n_ff || hp->n_ff > (1u << 20) || !hp->n_ctx_train)
+        return why(w, BPL_E_GGUF, "a model dimension is zero or outside the supported range", 0, 0);
     if (hp->n_head % hp->n_head_kv) return why(w, BPL_E_GGUF, "attention.head_count is not a multiple of attention.head_count_kv", 0, 0);
-    hp->head_dim = kl ? kl : hp->n_embd / hp->n_head;
+    // Qwen3's head size is not width / heads (128 against 64 for Qwen3-0.6B), so it must be stated
+    if (!kl) return why(w, BPL_E_UNSUPPORTED, "missing key qwen3.attention.key_length (the head size)", 0, 0);
+    hp->head_dim = kl;
     if (vl && vl != hp->head_dim) return why(w, BPL_E_UNSUPPORTED, "attention.value_length differs from attention.key_length", 0, 0);
     if (rd && rd != hp->head_dim) return why(w, BPL_E_UNSUPPORTED, "rope.dimension_count differs from the head size (partial RoPE)", 0, 0);
     if (hp->head_dim % 2 || hp->head_dim > 1024) return why(w, BPL_E_UNSUPPORTED, "head size is odd or above 1024", 0, 0);
+    if ((uint64_t) hp->n_head * hp->head_dim > 65536) return why(w, BPL_E_GGUF, "heads x head size above 65536", 0, 0);
     if (!(hp->eps > 0.0f && hp->eps < 1.0f) || !(hp->rope_base > 1.0f && hp->rope_base < 1e12f)) return why(w, BPL_E_GGUF, "RMSNorm epsilon or RoPE base out of range", 0, 0);
     const u8 *st; u64 sn;
     if (!bpl_gguf_get_str(g, "qwen3.rope.scaling.type", &st, &sn) && !streq(st, sn, "none"))
@@ -167,6 +172,11 @@ static int collect(const bpl_gguf *g, const bpl_qwen3_hparams *hp, wt *ws, u32 *
 
 typedef struct { u64 w, desc, data, kc, vc, act, stage, total; u64 act_x, act_xin, act_xn, act_q, act_k, act_v, act_att, act_g, act_u, act_o, act_xs, act_sc, act_rc, act_rs, act_logit, act_xq; } lay;
 
+#define LAYOUT_LIMIT (1ull << 40)   // every size and offset stays below 1 TiB, far below 2^64
+
+// a * b, or LAYOUT_LIMIT when it would reach it (the plan is then refused)
+static u64 mul_lim(u64 a, u64 b) { return (a && b > LAYOUT_LIMIT / a) ? LAYOUT_LIMIT : a * b; }
+
 static int make_layout(const bpl_qwen3_hparams *hp, const bpl_qwen3_opts *o, const wt *ws, u32 n_w, lay *L, u64 *data_bytes) {
     u64 p = up(sizeof(struct bpl_qwen3), 64);
     L->w = p; p = up(p + (u64) n_w * sizeof(wt), 64);
@@ -177,7 +187,7 @@ static int make_layout(const bpl_qwen3_hparams *hp, const bpl_qwen3_opts *o, con
     *data_bytes = db;
     p = up(p + db, 64);
     u64 kvdim = (u64) hp->n_head_kv * hp->head_dim, es = o->kv_f16 ? 2 : 4;
-    u64 kvb = (u64) hp->n_layer * o->n_ctx * kvdim * es;
+    u64 kvb = mul_lim(mul_lim(mul_lim(hp->n_layer, o->n_ctx), kvdim), es);
     L->kc = p; p = up(p + kvb, 64);
     L->vc = p; p = up(p + kvb, 64);
     u64 B = o->n_batch, D = hp->n_embd, Q = (u64) hp->n_head * hp->head_dim, F = hp->n_ff;
@@ -201,7 +211,7 @@ static int make_layout(const bpl_qwen3_hparams *hp, const bpl_qwen3_opts *o, con
     L->act_xq = p; p = up(p + maxk, 64);
     L->stage = p; p = up(p + STAGE_BYTES, 64);
     L->total = p;
-    return BPL_OK;
+    return p < LAYOUT_LIMIT && db < LAYOUT_LIMIT && kvb < LAYOUT_LIMIT ? BPL_OK : BPL_E_RANGE;
 }
 
 static int check_opts(const bpl_qwen3_opts *o, const char **w) {
@@ -221,8 +231,9 @@ int bpl_qwen3_plan(const bpl_gguf *g, const bpl_qwen3_opts *o, uint64_t *bytes, 
     u32 n_w;
     if ((rc = collect(g, &hp, g_plan_ws, &n_w, w))) return rc;
     hp.n_vocab = g_plan_ws[0].rows;
+    if (o->n_ctx > hp.n_ctx_train) return why(w, BPL_E_RANGE, "the context is longer than the model's trained context (qwen3.context_length)", 0, 0);
     lay L; u64 db;
-    make_layout(&hp, o, g_plan_ws, n_w, &L, &db);
+    if (make_layout(&hp, o, g_plan_ws, n_w, &L, &db)) return why(w, BPL_E_RANGE, "the model and context need more than 1 TiB of memory", 0, 0);
     *bytes = L.total;
     return BPL_OK;
 }
@@ -272,18 +283,25 @@ int bpl_qwen3_create(void *mem, uint64_t bytes, const bpl_gguf *g, const bpl_qwe
     return BPL_OK;
 }
 
-const bpl_qwen3_hparams *bpl_qwen3_hp(const bpl_qwen3 *m) { return &m->hp; }
+static int model_ok(const bpl_qwen3 *m) { return m && ((uintptr_t) m & 63) == 0 && m->magic == QWEN3_MAGIC && m->w && m->n_w; }
+
+const bpl_qwen3_hparams *bpl_qwen3_hp(const bpl_qwen3 *m) { return model_ok(m) ? &m->hp : 0; }
 
 void bpl_qwen3_destroy(bpl_qwen3 *m) {
-    if (!m || m->magic != QWEN3_MAGIC) return;
+    if (!model_ok(m)) return;
     for (u32 i = 0; i < m->n_w; i++)
         if (m->w[i].kind == K_Q8) bpl_tensor_invalidate(m->w[i].t);
     m->magic = 0;
 }
-uint32_t bpl_qwen3_n_weights(const bpl_qwen3 *m) { return m->n_w; }
-uint8_t *bpl_qwen3_stage(bpl_qwen3 *m, uint32_t *bytes) { *bytes = m->stage_bytes; return m->stage; }
+uint32_t bpl_qwen3_n_weights(const bpl_qwen3 *m) { return model_ok(m) ? m->n_w : 0; }
+uint8_t *bpl_qwen3_stage(bpl_qwen3 *m, uint32_t *bytes) {
+    if (!model_ok(m)) { *bytes = 0; return 0; }
+    *bytes = m->stage_bytes;
+    return m->stage;
+}
 
 int bpl_qwen3_weight(const bpl_qwen3 *m, uint32_t i, uint64_t *offset, uint64_t *bytes, const char **name) {
+    if (!model_ok(m)) return BPL_E_STATE;
     if (i >= m->n_w) return BPL_E_RANGE;
     *offset = m->w[i].off; *bytes = m->w[i].bytes;
     if (name) *name = m->w[i].name;
@@ -292,17 +310,21 @@ int bpl_qwen3_weight(const bpl_qwen3 *m, uint32_t i, uint64_t *offset, uint64_t 
 
 static int finite_f32(float v) { union { float f; u32 u; } x = {v}; return ((x.u >> 23) & 0xFF) != 0xFF; }
 
+// Any ingest error marks the whole model failed: it can never become ready (a new model must be created).
+static int fail(bpl_qwen3 *m, int rc) { m->failed = 1; return rc; }
+
 int bpl_qwen3_ingest(bpl_qwen3 *m, uint32_t i, uint32_t n) {
-    if (!m || m->magic != QWEN3_MAGIC || i >= m->n_w) return BPL_E_RANGE;
+    if (!model_ok(m) || m->failed) return BPL_E_STATE;
+    if (i >= m->n_w) return BPL_E_RANGE;
     wt *x = &m->w[i];
-    if (n > m->stage_bytes || n > x->bytes - x->done) return BPL_E_OVERRUN;
-    if (m->n_carry && m->carry_w != i) return BPL_E_STATE;      // finish one Q8_0 weight before the next
+    if (n > m->stage_bytes || n > x->bytes - x->done) return fail(m, BPL_E_OVERRUN);
+    if (m->n_carry && m->carry_w != i) return fail(m, BPL_E_STATE);      // finish one Q8_0 weight before the next
     const u8 *src = m->stage;
     if (x->kind == K_F32) {
         copy_bytes(x->dst + x->done, src, n);
         x->done += n;
         if (x->done == x->bytes)
-            for (u32 k = 0; k < x->K; k++) if (!finite_f32(((float *) x->dst)[k])) return BPL_E_NONFINITE_INPUT;
+            for (u32 k = 0; k < x->K; k++) if (!finite_f32(((float *) x->dst)[k])) return fail(m, BPL_E_NONFINITE_INPUT);
         return BPL_OK;
     }
     u32 left = n;
@@ -313,13 +335,13 @@ int bpl_qwen3_ingest(bpl_qwen3 *m, uint32_t i, uint32_t n) {
         if (m->n_carry == 34) {
             m->n_carry = 0;
             int rc = bpl_tensor_ingest_q8_0(x->t, m->carry, 34);
-            if (rc) return rc;
+            if (rc) return fail(m, rc);
         }
     }
     u32 whole = left / 34 * 34;
     if (whole) {
         int rc = bpl_tensor_ingest_q8_0(x->t, src, whole);
-        if (rc) return rc;
+        if (rc) return fail(m, rc);
         src += whole; left -= whole;
     }
     if (left) { copy_bytes(m->carry, src, left); m->n_carry = left; m->carry_w = i; }
@@ -328,6 +350,7 @@ int bpl_qwen3_ingest(bpl_qwen3 *m, uint32_t i, uint32_t n) {
 }
 
 int bpl_qwen3_ready(const bpl_qwen3 *m) {
+    if (!model_ok(m) || m->failed) return 0;
     for (u32 i = 0; i < m->n_w; i++) {
         if (m->w[i].done != m->w[i].bytes) return 0;
         if (m->w[i].kind == K_Q8 && bpl_tensor_state(m->w[i].t) != BPL_T_READY) return 0;
@@ -494,7 +517,7 @@ static int head_row(bpl_qwen3 *m, const float *xn_row, float *logits) {
     return BPL_OK;
 }
 
-static int usable(const bpl_qwen3 *m) { return m && m->magic == QWEN3_MAGIC && bpl_qwen3_ready(m); }
+static int usable(const bpl_qwen3 *m) { return bpl_qwen3_ready(m); }
 
 int bpl_qwen3_eval(bpl_qwen3 *m, const int32_t *tokens, uint32_t n, uint32_t pos0, float *logits, int all_rows) {
     if (!usable(m)) return BPL_E_STATE;

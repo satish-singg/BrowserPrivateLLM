@@ -27,8 +27,11 @@ typedef struct {
 
 typedef struct bpl_qwen3 bpl_qwen3;
 
-// Memory needed for this model and these options, or an error (BPL_E_UNSUPPORTED / BPL_E_GGUF) with
-// *why naming the missing key, tensor, shape or type.
+// Memory needed for this model and these options, or an error with *why naming the missing key, tensor,
+// shape or type (BPL_E_UNSUPPORTED / BPL_E_GGUF), or BPL_E_RANGE when n_ctx exceeds the model's trained
+// context (qwen3.context_length) or the plan would exceed 1 TiB. Dimensions are bounded (width up to
+// 65,536, up to 512 layers, 1,024 heads, heads x head size up to 65,536, feed-forward up to 2^20) before
+// any size is computed; qwen3.attention.key_length is required.
 int bpl_qwen3_plan(const bpl_gguf *g, const bpl_qwen3_opts *o, uint64_t *bytes, const char **why);
 int bpl_qwen3_create(void *mem, uint64_t bytes, const bpl_gguf *g, const bpl_qwen3_opts *o, bpl_qwen3 **out, const char **why);
 const bpl_qwen3_hparams *bpl_qwen3_hp(const bpl_qwen3 *m);
@@ -42,6 +45,8 @@ int bpl_qwen3_weight(const bpl_qwen3 *m, uint32_t i, uint64_t *offset, uint64_t 
 uint8_t *bpl_qwen3_stage(bpl_qwen3 *m, uint32_t *bytes);
 // Ingest the next n bytes of weight i, already copied to the start of the staging buffer. Chunks may
 // end anywhere (a partial quantisation block is carried to the next chunk). F32 weights must be finite.
+// Any error makes the model permanently unusable (ready() stays 0); create a new one to retry.
+// Every function checks that m is a live model and fails safely on a stale or invalid handle.
 int bpl_qwen3_ingest(bpl_qwen3 *m, uint32_t i, uint32_t n);
 int bpl_qwen3_ready(const bpl_qwen3 *m);          // 1 when every weight has been ingested completely
 

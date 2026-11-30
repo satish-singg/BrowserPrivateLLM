@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Serve the browser app on this computer only: app/ and build/*.wasm under the project root, nothing else.
+Every response carries a Content-Security-Policy: scripts and WebAssembly only from this server, and network
+connections only to this server and Hugging Face (the model download), so a page or worker cannot send
+anything anywhere else.
 
   serve_app.py ROOT PORT
 """
@@ -8,6 +11,18 @@ import os
 import sys
 
 ROOT, PORT = os.path.abspath(sys.argv[1]), int(sys.argv[2])
+CSP = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' 'wasm-unsafe-eval'",
+    "connect-src 'self' https://huggingface.co https://*.huggingface.co https://*.hf.co",
+    "worker-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+])
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -36,6 +51,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         super().end_headers()
 
     def log_message(self, fmt, *args):
