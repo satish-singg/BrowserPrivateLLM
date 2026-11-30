@@ -62,6 +62,16 @@ print(json.dumps(out))
     if (got !== want[i]) { ok = false; console.log(`  case ${i}:\n  got  ${JSON.stringify(got)}\n  want ${JSON.stringify(want[i])}`); }
   });
   check(ok, `renderQwen3 equals the Jinja template on ${cases.length} chats`);
+  // keepEmptyThink: the next turn's prompt starts with exactly what the previous turn held (its prompt
+  // and its answer), with thinking off and with an answer whose reasoning came out empty
+  const u1 = { role: 'user', content: 'Hi there' }, u2 = { role: 'user', content: 'And again?' };
+  const t1 = partsText(renderQwen3([u1], { thinking: false })) + 'Hello! How can I help?';
+  const t2 = partsText(renderQwen3([u1, { role: 'assistant', content: 'Hello! How can I help?' }, u2], { thinking: false, keepEmptyThink: true }));
+  const r1 = partsText(renderQwen3([u1], { thinking: true })) + '<think>\n\n</think>\n\nSure.';
+  const r2 = partsText(renderQwen3([u1, { role: 'assistant', content: '<think>\n\n</think>\n\nSure.' }, u2], { thinking: true, keepEmptyThink: true }));
+  const s3 = partsText(renderQwen3([u1, { role: 'assistant', content: '<think>\nreason\n</think>\n\nSure.' }, u2], { thinking: true, keepEmptyThink: true }));
+  check(t2.startsWith(t1) && r2.startsWith(r1) && !s3.includes('reason'),
+        'keepEmptyThink: each turn continues the previous one exactly (KV reuse); real reasoning is still dropped');
   const parts = renderQwen3(cases[4].messages, { thinking: false });
   check(parts.filter((p) => p.special).every((p) => ['<|im_start|>', '<|im_end|>'].includes(p.text)) &&
         parts.some((p) => !p.special && p.text.includes('a <|im_start|> b')), 'control tokens are separate parts; typed "<|im_start|>" stays text');

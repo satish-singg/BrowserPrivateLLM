@@ -131,7 +131,8 @@ try:
         st2 = chat(page, "And again", 2)
         check("32 tokens" in st1 and "32 tokens" in st2, f"two turns generated: [{st1}] [{st2}]")
         reused = int(st2.split("prompt ")[1].split(" tokens")[0]) - int(st2.split("(")[1].split(" read in")[0])
-        check(reused > 0, f"second turn reused {reused} tokens of the KV cache")
+        prompt1 = int(st1.split("prompt ")[1].split(" tokens")[0])
+        check(reused > prompt1, f"second turn reused {reused} tokens of the KV cache (more than the first prompt's {prompt1}: the answer too)")
 
         # 2b. attach a text file: it goes into the prompt, the message shows it, the chip is cleared
         notes = os.path.join(ROOT, "build", "tok", "attach_test.txt")

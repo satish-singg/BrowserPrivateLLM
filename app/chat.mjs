@@ -8,7 +8,12 @@ export const IM_START = '<|im_start|>', IM_END = '<|im_end|>', END_OF_TEXT = '<|
 // assistant turns is dropped, as the template does. Returns parts: { special: true } parts are control
 // tokens, the rest is text that is tokenized without special-token parsing, so text a user types such as
 // "<|im_start|>" stays text.
-export function renderQwen3(messages, { thinking = true } = {}) {
+//
+// keepEmptyThink (the app's setting): an earlier answer whose reasoning is empty keeps its empty
+// "<think>\n\n</think>\n\n" block, where the template drops it. The conversation is then the same tokens
+// the KV cache already holds, so the next turn reads only the new message instead of the whole history
+// again. Answers with real reasoning are still stripped of it, as the template does.
+export function renderQwen3(messages, { thinking = true, keepEmptyThink = false } = {}) {
   const parts = [];
   const sp = (t) => parts.push({ text: t, special: true });
   const tx = (t) => parts.push({ text: t, special: false });
@@ -22,9 +27,12 @@ export function renderQwen3(messages, { thinking = true } = {}) {
     if (m.role === 'user' || m.role === 'system') {
       sp(IM_START); tx(m.role + '\n' + m.content); sp(IM_END); tx('\n');
     } else if (m.role === 'assistant') {
-      let content = m.content;
-      if (content.includes('</think>')) content = content.split('</think>').pop().replace(/^\n+/, '');
-      sp(IM_START); tx('assistant\n' + content); sp(IM_END); tx('\n');
+      let content = m.content, reasoning = '';
+      if (content.includes('</think>')) {
+        reasoning = content.split('</think>')[0].split('<think>').pop().trim();
+        content = content.split('</think>').pop().replace(/^\n+/, '');
+      }
+      sp(IM_START); tx('assistant\n' + (keepEmptyThink && !reasoning ? '<think>\n\n</think>\n\n' : '') + content); sp(IM_END); tx('\n');
     } else {
       throw new Error(`unsupported role ${m.role}`);
     }

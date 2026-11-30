@@ -187,7 +187,7 @@ async function generate(post, { messages, thinking, sampling, maxTokens }) {
   if (!engine) throw new Error('no model loaded');
   if (!Array.isArray(messages) || !messages.length) throw new Error('generate needs messages');
   maxTokens = Math.max(1, Math.min(nCtx, maxTokens | 0 || 512));
-  const prompt = engine.encodeParts(renderQwen3(messages, { thinking: !!thinking }));
+  const prompt = engine.encodeParts(renderQwen3(messages, { thinking: !!thinking, keepEmptyThink: true }));
   if (prompt.length + maxTokens > nCtx)
     throw new Error(`the conversation is ${prompt.length} tokens; with ${maxTokens} more it does not fit in the context of ${nCtx} tokens. ` +
       'Start a new chat, attach less, or load the model with a larger context.');
