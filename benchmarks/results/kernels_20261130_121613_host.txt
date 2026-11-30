@@ -1,0 +1,94 @@
+zig: 0.17.1
+date: 2026-11-30T06:46:13.568Z
+os: Linux 6.8.0-1068-azure
+arch: x64
+node: v22.23.5
+v8: 12.4.254.21-node.57
+cpu: Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+cpu_mhz_reported: 2821
+logical_cpus: 8
+physical_cores: 4
+weights: [object Object]
+seed: 4242
+warmup_calls: 3
+observations: 20
+min_observation_ms: 50
+q8_0_scalar: sha256 26ec0644e04fbdb02cfb0d509cd6d6146e132161f0affc5f6b3739a2f52da66d
+  zig 0.17.1 (sha256 58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b) cc --target=wasm32-freestanding -O3 -nostdlib -std=c11 -Wall -Wextra -Werror -ffp-contract=off -mbulk-memory -Wl,--no-entry -Wl,--strip-all -Wl,--max-memory=4294901760 -Wl,--export=__heap_base -Wl,--export=__data_end -DBPL_SCALAR -Wl,--export-memory -Wl,--initial-memory=67108864 engine/kernels/q8_0.c
+q8_0_simd: sha256 7214b89ed9a720b2504e6776632c7093f1b496a1f11684723d498d3ec0141011
+  zig 0.17.1 (sha256 58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b) cc --target=wasm32-freestanding -O3 -nostdlib -std=c11 -Wall -Wextra -Werror -ffp-contract=off -mbulk-memory -Wl,--no-entry -Wl,--strip-all -Wl,--max-memory=4294901760 -Wl,--export=__heap_base -Wl,--export=__data_end -msimd128 -Wl,--export-memory -Wl,--initial-memory=67108864 engine/kernels/q8_0.c
+q8_0_relaxed: sha256 578934e2b28707e73679f892776c7b57e9a10b5df6c206080d94fb3b5f053dfa
+  zig 0.17.1 (sha256 58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b) cc --target=wasm32-freestanding -O3 -nostdlib -std=c11 -Wall -Wextra -Werror -ffp-contract=off -mbulk-memory -Wl,--no-entry -Wl,--strip-all -Wl,--max-memory=4294901760 -Wl,--export=__heap_base -Wl,--export=__data_end -msimd128 -mrelaxed-simd -DBPL_RELAXED -Wl,--export-memory -Wl,--initial-memory=67108864 engine/kernels/q8_0.c
+
+nominal weight-stream throughput, one thread, GB/s: median [p10, p90] (min-max)
+attn_q                         2048x1024  q8_0_scalar   GGUF 1.87 [1.74, 1.95] (1.45-1.95) | Rows 1.93 [1.84, 1.93] (1.73-1.94) | ingest 4.0/4.2 ms | break-even 5.5 tokens
+attn_q                         2048x1024  q8_0_simd     GGUF 9.89 [8.72, 10.39] (5.09-10.40) | Rows 9.57 [8.98, 9.61] (8.05-9.62) | ingest 0.8/0.9 ms | break-even never (Rows not faster)
+attn_q                         2048x1024  q8_0_relaxed  GGUF 3.77 [3.56, 3.79] (3.11-3.80) | Rows 3.79 [3.73, 3.80] (3.63-3.80) | ingest 0.4/0.7 ms | break-even 86.9 tokens
+attn_k / attn_v                1024x1024  q8_0_scalar   GGUF 1.93 [1.70, 1.97] (1.02-1.98) | Rows 1.93 [1.85, 1.95] (1.70-1.95) | ingest 1.8/1.9 ms | break-even never (Rows not faster)
+attn_k / attn_v                1024x1024  q8_0_simd     GGUF 10.62 [6.93, 10.81] (5.82-10.91) | Rows 9.81 [9.18, 9.88] (7.55-9.90) | ingest 0.3/0.2 ms | break-even never (Rows not faster)
+attn_k / attn_v                1024x1024  q8_0_relaxed  GGUF 3.81 [3.28, 3.84] (2.42-3.84) | Rows 3.83 [3.78, 3.83] (3.67-3.84) | ingest 0.5/0.2 ms | break-even 0.0 tokens
+attn_output                    1024x2048  q8_0_scalar   GGUF 1.95 [1.88, 1.96] (1.09-1.97) | Rows 1.96 [1.88, 1.96] (1.84-1.96) | ingest 4.5/3.9 ms | break-even 0.0 tokens
+attn_output                    1024x2048  q8_0_simd     GGUF 10.60 [6.61, 10.78] (5.36-10.79) | Rows 9.73 [9.51, 9.80] (9.16-9.83) | ingest 0.4/0.9 ms | break-even never (Rows not faster)
+attn_output                    1024x2048  q8_0_relaxed  GGUF 3.75 [3.21, 3.83] (2.66-3.84) | Rows 3.82 [3.72, 3.82] (3.48-3.83) | ingest 0.4/1.0 ms | break-even 49.8 tokens
+ffn_gate / ffn_up              3072x1024  q8_0_scalar   GGUF 1.92 [1.78, 1.94] (0.96-1.95) | Rows 1.93 [1.89, 1.94] (1.70-1.94) | ingest 5.3/5.1 ms | break-even 0.0 tokens
+ffn_gate / ffn_up              3072x1024  q8_0_simd     GGUF 10.41 [6.78, 10.46] (5.44-10.48) | Rows 9.57 [9.52, 9.59] (7.26-9.61) | ingest 1.1/1.1 ms | break-even never (Rows not faster)
+ffn_gate / ffn_up              3072x1024  q8_0_relaxed  GGUF 3.72 [3.36, 3.80] (3.13-3.80) | Rows 3.80 [3.78, 3.80] (3.47-3.80) | ingest 0.9/1.3 ms | break-even 17.9 tokens
+ffn_down                       1024x3072  q8_0_scalar   GGUF 1.97 [1.86, 1.98] (1.25-1.98) | Rows 1.97 [1.95, 1.97] (1.83-1.97) | ingest 5.5/5.7 ms | break-even never (Rows not faster)
+ffn_down                       1024x3072  q8_0_simd     GGUF 10.91 [7.20, 11.13] (5.28-11.16) | Rows 10.08 [9.75, 10.14] (9.39-10.18) | ingest 0.6/1.1 ms | break-even never (Rows not faster)
+ffn_down                       1024x3072  q8_0_relaxed  GGUF 3.77 [3.46, 3.82] (3.18-3.82) | Rows 3.78 [2.99, 3.82] (2.25-3.83) | ingest 1.1/1.0 ms | break-even 0.0 tokens
+output (LM head)             151936x1024  q8_0_scalar   GGUF 1.49 [1.28, 1.78] (1.20-1.81) | Rows 1.35 [1.21, 1.45] (1.12-1.45) | ingest 217.5/220.6 ms | break-even never (Rows not faster)
+output (LM head)             151936x1024  q8_0_simd     GGUF 6.47 [4.28, 6.93] (3.33-7.02) | Rows 4.48 [4.06, 5.65] (3.91-6.25) | ingest 47.8/46.8 ms | break-even never (Rows not faster)
+output (LM head)             151936x1024  q8_0_relaxed  GGUF 3.08 [2.84, 3.32] (2.77-3.35) | Rows 2.67 [2.55, 2.80] (2.53-2.89) | ingest 51.7/60.6 ms | break-even never (Rows not faster)
+
+--- real Qwen3-0.6B Q8_0 tensors
+date: 2026-11-30T06:47:02.373Z
+os: Linux 6.8.0-1068-azure
+arch: x64
+node: v22.23.5
+v8: 12.4.254.21-node.57
+cpu: Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+cpu_mhz_reported: 3391
+logical_cpus: 8
+physical_cores: 4
+weights: [object Object]
+seed: 4242
+warmup_calls: 3
+observations: 20
+min_observation_ms: 50
+q8_0_scalar: sha256 26ec0644e04fbdb02cfb0d509cd6d6146e132161f0affc5f6b3739a2f52da66d
+  zig 0.17.1 (sha256 58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b) cc --target=wasm32-freestanding -O3 -nostdlib -std=c11 -Wall -Wextra -Werror -ffp-contract=off -mbulk-memory -Wl,--no-entry -Wl,--strip-all -Wl,--max-memory=4294901760 -Wl,--export=__heap_base -Wl,--export=__data_end -DBPL_SCALAR -Wl,--export-memory -Wl,--initial-memory=67108864 engine/kernels/q8_0.c
+q8_0_simd: sha256 7214b89ed9a720b2504e6776632c7093f1b496a1f11684723d498d3ec0141011
+  zig 0.17.1 (sha256 58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b) cc --target=wasm32-freestanding -O3 -nostdlib -std=c11 -Wall -Wextra -Werror -ffp-contract=off -mbulk-memory -Wl,--no-entry -Wl,--strip-all -Wl,--max-memory=4294901760 -Wl,--export=__heap_base -Wl,--export=__data_end -msimd128 -Wl,--export-memory -Wl,--initial-memory=67108864 engine/kernels/q8_0.c
+q8_0_relaxed: sha256 578934e2b28707e73679f892776c7b57e9a10b5df6c206080d94fb3b5f053dfa
+  zig 0.17.1 (sha256 58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b) cc --target=wasm32-freestanding -O3 -nostdlib -std=c11 -Wall -Wextra -Werror -ffp-contract=off -mbulk-memory -Wl,--no-entry -Wl,--strip-all -Wl,--max-memory=4294901760 -Wl,--export=__heap_base -Wl,--export=__data_end -msimd128 -mrelaxed-simd -DBPL_RELAXED -Wl,--export-memory -Wl,--initial-memory=67108864 engine/kernels/q8_0.c
+
+nominal weight-stream throughput, one thread, GB/s: median [p10, p90] (min-max)
+real token_embd.weight       151936x1024  q8_0_scalar   GGUF 1.22 [1.18, 1.27] (1.10-1.57) | Rows 1.29 [1.20, 1.42] (1.16-1.63) | ingest 210.9/166.7 ms | break-even 0.0 tokens
+real token_embd.weight       151936x1024  q8_0_simd     GGUF 5.43 [4.67, 6.30] (3.86-7.07) | Rows 4.54 [4.13, 5.12] (3.96-6.90) | ingest 53.7/56.4 ms | break-even never (Rows not faster)
+real token_embd.weight       151936x1024  q8_0_relaxed  GGUF 2.76 [2.67, 2.88] (2.65-2.95) | Rows 2.66 [2.55, 2.80] (2.46-2.98) | ingest 55.8/64.2 ms | break-even never (Rows not faster)
+real blk.0.attn_k.weight       1024x1024  q8_0_scalar   GGUF 1.20 [0.83, 1.33] (0.69-1.40) | Rows 1.24 [1.08, 1.51] (1.03-1.76) | ingest 1.7/3.0 ms | break-even 47.0 tokens
+real blk.0.attn_k.weight       1024x1024  q8_0_simd     GGUF 8.17 [6.43, 10.82] (5.91-11.08) | Rows 6.06 [5.07, 6.90] (4.72-7.13) | ingest 0.5/0.4 ms | break-even never (Rows not faster)
+real blk.0.attn_k.weight       1024x1024  q8_0_relaxed  GGUF 2.99 [1.60, 3.25] (1.44-3.38) | Rows 3.01 [2.89, 3.21] (2.80-3.29) | ingest 0.4/0.4 ms | break-even 18.3 tokens
+real blk.0.attn_output.weight   1024x2048  q8_0_scalar   GGUF 1.24 [0.87, 1.47] (0.68-1.62) | Rows 1.31 [1.18, 1.50] (1.13-1.51) | ingest 3.9/4.9 ms | break-even 9.7 tokens
+real blk.0.attn_output.weight   1024x2048  q8_0_simd     GGUF 6.24 [4.70, 7.17] (4.21-7.28) | Rows 6.09 [4.99, 6.48] (4.94-6.80) | ingest 1.0/0.8 ms | break-even never (Rows not faster)
+real blk.0.attn_output.weight   1024x2048  q8_0_relaxed  GGUF 3.04 [2.47, 3.18] (1.86-3.22) | Rows 3.00 [2.86, 3.12] (2.74-3.20) | ingest 1.1/1.1 ms | break-even never (Rows not faster)
+real blk.0.attn_q.weight       2048x1024  q8_0_scalar   GGUF 1.28 [1.04, 1.40] (0.79-1.46) | Rows 1.28 [1.18, 1.34] (1.12-1.39) | ingest 3.8/4.1 ms | break-even 99.3 tokens
+real blk.0.attn_q.weight       2048x1024  q8_0_simd     GGUF 6.64 [4.16, 7.43] (2.77-7.75) | Rows 6.04 [5.43, 7.03] (5.25-7.61) | ingest 1.1/0.9 ms | break-even never (Rows not faster)
+real blk.0.attn_q.weight       2048x1024  q8_0_relaxed  GGUF 3.08 [2.27, 3.18] (2.07-3.23) | Rows 3.51 [2.84, 3.72] (2.74-3.73) | ingest 0.7/0.7 ms | break-even 0.0 tokens
+real blk.0.ffn_down.weight     1024x3072  q8_0_scalar   GGUF 1.26 [0.83, 1.39] (0.40-1.49) | Rows 1.31 [1.24, 1.44] (1.17-1.53) | ingest 5.4/6.4 ms | break-even 9.8 tokens
+real blk.0.ffn_down.weight     1024x3072  q8_0_simd     GGUF 6.09 [4.41, 6.56] (3.77-7.85) | Rows 6.10 [5.19, 7.07] (4.67-7.34) | ingest 1.0/1.5 ms | break-even 246.3 tokens
+real blk.0.ffn_down.weight     1024x3072  q8_0_relaxed  GGUF 2.98 [1.93, 3.17] (1.67-3.37) | Rows 3.00 [2.83, 3.27] (2.78-3.41) | ingest 2.2/1.5 ms | break-even 0.0 tokens
+real blk.0.ffn_gate.weight     3072x1024  q8_0_scalar   GGUF 1.30 [0.96, 1.53] (0.88-1.65) | Rows 1.33 [1.08, 1.60] (1.04-1.71) | ingest 6.1/6.3 ms | break-even 6.1 tokens
+real blk.0.ffn_gate.weight     3072x1024  q8_0_simd     GGUF 6.54 [4.81, 8.37] (2.99-8.68) | Rows 5.89 [5.10, 6.45] (4.61-7.65) | ingest 1.0/1.2 ms | break-even never (Rows not faster)
+real blk.0.ffn_gate.weight     3072x1024  q8_0_relaxed  GGUF 3.04 [2.21, 3.63] (1.53-3.73) | Rows 3.00 [2.77, 3.45] (2.72-3.53) | ingest 1.2/1.4 ms | break-even never (Rows not faster)
+
+build q8_0_simd_mt, matrix 262144 x 1024 (272.0 MiB per layout), 8 logical CPUs
+
+workers | spawn + instantiate | GGUF layout | Rows layout | barrier round trip
+      1 |            117.6 ms |   5.18 GB/s |   4.88 GB/s |     13.6 us
+      2 |             52.7 ms |   9.04 GB/s |   8.76 GB/s |     29.4 us
+      4 |             68.2 ms |  13.18 GB/s |  12.27 GB/s |     37.0 us
+      8 |            108.2 ms |  16.31 GB/s |  14.03 GB/s |    131.0 us
+(nominal weight-stream throughput: matrix bytes / time, steady state, spawn excluded;
+ worker counts above the 8 logical CPUs are oversubscribed and show scheduling robustness, not efficiency)
+test_threads: all checks passed

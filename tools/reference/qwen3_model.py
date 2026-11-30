@@ -1,9 +1,11 @@
 """Qwen3 in NumPy float64 on the dequantised weights of a GGUF file, written from the architecture.
 
 Shared by qwen3_numpy.py (whole-model passes) and qwen3_layers.py (layer-local check). Every weight
-matmul can optionally reproduce the pinned ggml CPU backend's activation quantisation (ggml_emul.py);
-everything else is float64, so this is a high-precision reference with llama.cpp-style activation
-quantisation, not a bit-exact copy of llama.cpp's f32 arithmetic.
+matmul can optionally reproduce the pinned ggml CPU backend's activation quantisation (ggml_emul.py),
+together with ggml's float32 RMSNorm (so the values that get quantised match llama.cpp's bit for bit when
+the input does); everything else is float64. It is a high-precision reference with llama.cpp-style
+activation quantisation, not a bit-exact copy of llama.cpp's f32 arithmetic: matmul sums, softmax and
+SiLU are float64 here and float32 in llama.cpp.
 """
 import os
 import sys
@@ -47,6 +49,23 @@ class Qwen3:
     def rms(self, x, g):
         return x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + self.EPS) * g
 
+    def rms_ggml(self, x, g):
+        """RMSNorm exactly as ggml's CPU rms_norm_f32 (+ mul by the weight) computes it in float32:
+        squares rounded to f32 and summed in double, mean = (float)(sum / n), scale = 1.0f / sqrtf(mean + eps),
+        y = (x * scale) * w with each product rounded to f32. Used before every quantised matmul in the
+        emulated passes, so that, given llama.cpp's own f32 input, the activations that get quantised are
+        bit-identical to llama.cpp's."""
+        f32 = np.float32
+        x32 = np.asarray(x, f32)
+        sq = (x32 * x32).astype(np.float64)
+        mean = (sq.sum(axis=-1, keepdims=True) / x32.shape[-1]).astype(f32)
+        scale = (f32(1.0) / np.sqrt((mean + f32(self.EPS)).astype(f32))).astype(f32)
+        y = (x32 * scale).astype(f32)
+        return (y * np.asarray(g, f32)).astype(f32).astype(np.float64)
+
+    def norm(self, x, g, emulate):
+        return self.rms_ggml(x, g) if emulate else self.rms(x, g)
+
     def rope(self, x, pos):  # NEOX: rotate the two halves of each head
         half = self.HD // 2
         inv = self.BASE ** (-np.arange(half, dtype=np.float64) * 2 / self.HD)
@@ -62,12 +81,12 @@ class Qwen3:
         """Attention sub-layer of layer i on residual x (n, D); returns its contribution to the residual."""
         n, p = len(x), f"blk.{i}."
         pos = np.arange(n, dtype=np.float64)
-        h = self.rms(x, self.w(p + "attn_norm.weight"))
+        h = self.norm(x, self.w(p + "attn_norm.weight"), emulate)
         q = self.mm(h, p + "attn_q.weight", emulate, policy).reshape(n, self.NH, self.HD)
         k = self.mm(h, p + "attn_k.weight", emulate, policy).reshape(n, self.NKV, self.HD)
         v = self.mm(h, p + "attn_v.weight", emulate, policy).reshape(n, self.NKV, self.HD)
         if p + "attn_q_norm.weight" in self.T:
-            q, k = self.rms(q, self.w(p + "attn_q_norm.weight")), self.rms(k, self.w(p + "attn_k_norm.weight"))
+            q, k = self.norm(q, self.w(p + "attn_q_norm.weight"), emulate), self.norm(k, self.w(p + "attn_k_norm.weight"), emulate)
         q, k = self.rope(q, pos), self.rope(k, pos)
         g, mask = self.NH // self.NKV, np.triu(np.full((n, n), -np.inf), 1)
         att = np.empty((n, self.NH, self.HD))
@@ -80,12 +99,12 @@ class Qwen3:
     def ffn(self, i, x, emulate, policy):
         """SwiGLU sub-layer of layer i on residual x; returns its contribution to the residual."""
         p = f"blk.{i}."
-        h = self.rms(x, self.w(p + "ffn_norm.weight"))
+        h = self.norm(x, self.w(p + "ffn_norm.weight"), emulate)
         gt, up = self.mm(h, p + "ffn_gate.weight", emulate, policy), self.mm(h, p + "ffn_up.weight", emulate, policy)
         return self.mm(gt / (1 + np.exp(-gt)) * up, p + "ffn_down.weight", emulate, policy)
 
-    def final_norm(self, x):
-        return self.rms(x, self.w("output_norm.weight"))
+    def final_norm(self, x, emulate=False):
+        return self.norm(x, self.w("output_norm.weight"), emulate)
 
     def lm_head(self, xn, emulate, policy):
         head = self.T["output.weight"] if not self.tied else self.T["token_embd.weight"]
@@ -106,4 +125,4 @@ class Qwen3:
         for i in range(self.L):
             x = x + self.attention(i, x, emulate, policy)
             x = x + self.ffn(i, x, emulate, policy)
-        return self.lm_head(self.final_norm(x), emulate, policy)
+        return self.lm_head(self.final_norm(x, emulate), emulate, policy)

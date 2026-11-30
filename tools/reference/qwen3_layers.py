@@ -14,9 +14,13 @@ with llama.cpp's activation quantisation emulated (ggml_emul.py) and float64 eve
 comparison is per token row: ||ours - llama|| / ||llama|| of the sub-layer's contribution. An error in
 any operation shows up in the sub-layer that contains it; rounding differences cannot accumulate.
 
-Gate (exit code 1): the median over the rows of each sub-layer within 1e-4 (a systematic error, such
-as a 0.1 % mistake in RoPE, gives about 3e-3), and every row of every sub-layer within 0.01 (a single
-activation rounded the other way at a quantisation boundary can move one row by about 1e-3).
+Gate (exit code 1): every row of every sub-layer within 0.01, and, for sub-layers with at least 8 rows,
+the median over the rows within 1e-4. A systematic error, such as a 0.1 % mistake in RoPE, gives a
+median of about 3e-3. Isolated rows can legitimately reach about 1e-3: llama.cpp's float32 sums differ
+from float64 in the last bits, and when that moves a value across a quantisation boundary in a block
+holding one of Qwen3's outlier activations (the first token, layers 3 to 8), the block's large scale
+turns a one-step rounding difference into a visible error. One row cannot separate that from a
+systematic error, so prompts shorter than 8 tokens are held to the per-row bound only.
 Non-finite values fail. The same comparison without activation
 quantisation is reported for information.
 
@@ -76,7 +80,7 @@ for mode, emulate in (("emulated", True), ("unquantised", False)):
         subs.append({"sublayer": f"attention-{i}", "max": float(e.max()), "median": float(np.median(e)), "worst_row": int(e.argmax())}); allrows.append(e)
         e = rel_rows(m.ffn(i, ffn_inp[i], emulate, a.policy), l_out[i] - ffn_inp[i])
         subs.append({"sublayer": f"ffn-{i}", "max": float(e.max()), "median": float(np.median(e)), "worst_row": int(e.argmax())}); allrows.append(e)
-    e = rel_rows(m.final_norm(l_out[L - 1]), result_norm)
+    e = rel_rows(m.final_norm(l_out[L - 1], emulate), result_norm)
     subs.append({"sublayer": "final_norm", "max": float(e.max()), "median": float(np.median(e)), "worst_row": int(e.argmax())}); allrows.append(e)
     e = rel_rows(m.lm_head(result_norm, emulate, a.policy).astype(np.float64), logits_llama)
     subs.append({"sublayer": "lm_head", "max": float(e.max()), "median": float(np.median(e)), "worst_row": int(e.argmax())}); allrows.append(e)
@@ -88,7 +92,7 @@ json.dump(report, open(a.report, "w"), indent=1)
 e = report["emulated"]
 print(json.dumps({"emulated_max": e["max"], "emulated_median": e["median"], "worst": e["worst_sublayer"], "worst_row": e["worst_row"],
                   "unquantised_max": report["unquantised"]["max"], "unquantised_worst": report["unquantised"]["worst_sublayer"]}))
-bad_median = [d for d in e["sublayers"] if d["median"] > 1e-4]
+bad_median = [d for d in e["sublayers"] if d["median"] > 1e-4 and n >= 8]
 if e["max"] > 0.01 or bad_median:
     msg = f"max {e['max']:.3e} in {e['worst_sublayer']} (row {e['worst_row']})"
     if bad_median:

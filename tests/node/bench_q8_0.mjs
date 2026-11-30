@@ -71,7 +71,7 @@ const env = {
     return [b, { sha256: crypto.createHash('sha256').update(bytes).digest('hex'), flags: fs.existsSync(flagsFile) ? fs.readFileSync(flagsFile, 'utf8').trim() : 'unknown' }];
   })),
 };
-for (const [k, v] of Object.entries(env)) if (k !== 'builds') console.log(`${k}: ${v}`);
+for (const [k, v] of Object.entries(env)) if (k !== 'builds') console.log(`${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`);
 for (const [b, v] of Object.entries(env.builds)) console.log(`${b}: sha256 ${v.sha256}\n  ${v.flags}`);
 
 const pct = (s, p) => s[Math.min(s.length - 1, Math.floor(p * (s.length - 1) + 0.5))];
