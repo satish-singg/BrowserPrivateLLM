@@ -239,10 +239,25 @@ static int run_generate(const char *model, const char *refp, const char *pol, co
         int top = bpl_argmax(ours, (uint32_t) V);
         int lt = r.top_ids[(size_t) i * r.topk];
         double margin = r.topk > 1 ? (double) r.top_val[(size_t) i * r.topk] - r.top_val[(size_t) i * r.topk + 1] : 1e9;
-        fprintf(o, "%s{\"top1_ours\": %d, \"top1_llama\": %d, \"llama_margin\": %.6g", i ? ", " : "", top, lt, margin);
+        // llama_gap: llama.cpp's logit of its top-1 minus its logit of our top-1 (exact with full logits,
+        // else from its top-k list, or at least its top-1 minus its k-th); ours_gap: the same gap in our logits
+        double lgap = 0, ogap = (double) ours[top] - ours[lt];
+        if (top != lt) {
+            if (i < r.full_rows) lgap = (double) r.full[(size_t) i * V + lt] - r.full[(size_t) i * V + top];
+            else {
+                lgap = (double) r.top_val[(size_t) i * r.topk] - r.top_val[(size_t) i * r.topk + r.topk - 1];
+                for (int k = 0; k < r.topk; k++)
+                    if (r.top_ids[(size_t) i * r.topk + k] == top) lgap = (double) r.top_val[(size_t) i * r.topk] - r.top_val[(size_t) i * r.topk + k];
+            }
+        }
+        fprintf(o, "%s{\"top1_ours\": %d, \"top1_llama\": %d, \"llama_margin\": %.6g, \"llama_gap\": %.6g, \"ours_gap\": %.6g",
+                i ? ", " : "", top, lt, margin, lgap, ogap);
         if (i < r.full_rows) {
             const float *th = r.full + (size_t) i * V;
-            fprintf(o, ", \"rel_l2\": %.6g, \"kl\": %.6g", rel_row(ours, th, (size_t) V), kl_row(th, ours, V));
+            double m1 = 0, m2 = 0;                       // noise level: sd over the vocabulary of ours - llama
+            for (int k = 0; k < V; k++) { double dd = (double) ours[k] - th[k]; m1 += dd; m2 += dd * dd; }
+            m1 /= V;
+            fprintf(o, ", \"rel_l2\": %.6g, \"kl\": %.6g, \"noise_sd\": %.6g", rel_row(ours, th, (size_t) V), kl_row(th, ours, V), sqrt(m2 / V - m1 * m1));
         }
         fprintf(o, "}");
     }

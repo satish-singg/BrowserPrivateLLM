@@ -20,7 +20,8 @@ for f in bpl_tok_mem_bytes bpl_tok_init bpl_tok_n_tokens bpl_tok_type bpl_tok_to
 ENGINE_EXPORTS="$TOK_EXPORTS"
 for f in bpl_gguf_mem_bytes bpl_gguf_parse bpl_gguf_error bpl_gguf_str_array_bytes bpl_gguf_str_array bpl_gguf_i32_array \
          bpl_qwen3_plan bpl_qwen3_create bpl_qwen3_destroy bpl_qwen3_hp bpl_qwen3_n_weights bpl_qwen3_weight bpl_qwen3_stage \
-         bpl_qwen3_ingest bpl_qwen3_ready bpl_qwen3_eval bpl_argmax; do ENGINE_EXPORTS+=" -Wl,--export=$f"; done
+         bpl_qwen3_ingest bpl_qwen3_ready bpl_qwen3_eval bpl_argmax bpl_qwen3_embed bpl_qwen3_attention bpl_qwen3_ffn \
+         bpl_qwen3_project bpl_qwen3_final_norm bpl_qwen3_lm_head; do ENGINE_EXPORTS+=" -Wl,--export=$f"; done
 ENGINE_SRC="engine/kernels/q8_0.c engine/gguf/gguf.c engine/runtime/qwen3.c engine/tokenizer/tokenizer.c"
 
 COMMON="--target=wasm32-freestanding -O3 -nostdlib -std=c11 -Wall -Wextra -Werror -ffp-contract=off -mbulk-memory -Wl,--no-entry -Wl,--strip-all -Wl,--max-memory=4294901760 -Wl,--export=__heap_base -Wl,--export=__data_end"

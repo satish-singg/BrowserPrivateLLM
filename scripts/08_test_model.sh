@@ -5,8 +5,8 @@
 #   * GGUF reader: every key, array and tensor identical to inventory.json; the tiny files also fuzzed
 #     (every header prefix and truncation, 20,000 corrupted headers) with undefined-behaviour traps on;
 #   * layer-local: every engine sub-layer on llama.cpp's own input, per prompt (the strict check);
-#   * the same whole-model runs on the WebAssembly engine (app/engine.mjs in Node): the scalar build
-#     bit-identical to the native engine, the SIMD build within the gates;
+#   * the same runs on the WebAssembly engine (app/engine.mjs in Node): the scalar build bit-identical to
+#     the native engine, the SIMD build layer-local and whole-model within the gates;
 #   * whole model: teacher-forced logits on every recorded row and free-running greedy decoding, per
 #     prompt, plus single-token prefill (bit-identical to batched) and the fp16 KV cache on the first
 #     prompt; the logit gates are scaled by the float64 reference's distance from llama.cpp (deq/).
@@ -129,6 +129,11 @@ for entry in "${MODELS[@]}"; do
       bash -c "node '$BPL_ROOT/tests/node/test_engine_wasm.mjs' $b '$gguf' '$ref/$v/$p.bin' '$policy' $kv $pre '$j' && '$PY' '$BPL_ROOT/tools/reference/check_qwen3_generate.py' '$j' '$deq' $same"
   }
   for p in "${names[@]}"; do run_wasm scalar batch "$p" f32 batch "WebAssembly scalar $p"; done
+  for p in "${names[@]}"; do
+    step "$mid/wasm_simd_layers_$p" "WebAssembly SIMD layer-local $p" "$gguf" "$ref/layers/$p.layers.bin" "$ref/batch/$p.bin" \
+      "$BPL_BUILD/engine_simd.wasm" "$BPL_ROOT/app/engine.mjs" "$BPL_ROOT/tests/node/test_engine_wasm_layers.mjs" -- \
+      node "$BPL_ROOT/tests/node/test_engine_wasm_layers.mjs" simd "$gguf" "$ref/layers/$p.layers.bin" "$ref/batch/$p.bin" "$policy"
+  done
   for p in "${names[@]}"; do run_wasm simd batch "$p" f32 batch "WebAssembly SIMD $p"; done
   [[ -f "$ref/single/$first.bin" ]] && run_wasm simd single "$first" f32 single "WebAssembly SIMD single-token prefill $first"
   [[ -f "$ref/kv_f16/$first.bin" ]] && run_wasm simd kv_f16 "$first" f16 batch "WebAssembly SIMD fp16 KV cache $first"

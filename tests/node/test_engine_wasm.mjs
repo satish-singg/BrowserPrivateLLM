@@ -97,10 +97,21 @@ const tTf = (performance.now() - t0) / 1000;
 const rowsOut = [];
 for (let i = 0; i < r.rows; i++) {
   const ours = lg.subarray(i * V, (i + 1) * V);
-  const row = { top1_ours: argmax(ours), top1_llama: r.topIds[i][0], llama_margin: r.topVal[i].length > 1 ? r.topVal[i][0] - r.topVal[i][1] : 1e9 };
+  const top = argmax(ours), lt = r.topIds[i][0], tk = r.topIds[i].length;
+  const row = { top1_ours: top, top1_llama: lt, llama_margin: tk > 1 ? r.topVal[i][0] - r.topVal[i][1] : 1e9, llama_gap: 0, ours_gap: ours[top] - ours[lt] };
+  if (top !== lt) {   // as in tests/native/test_qwen3.c
+    if (i < r.fullRows) row.llama_gap = r.full[i * V + lt] - r.full[i * V + top];
+    else {
+      row.llama_gap = r.topVal[i][0] - r.topVal[i][tk - 1];
+      for (let k = 0; k < tk; k++) if (r.topIds[i][k] === top) row.llama_gap = r.topVal[i][0] - r.topVal[i][k];
+    }
+  }
   if (i < r.fullRows) {
     const th = r.full.subarray(i * V, (i + 1) * V);
     row.rel_l2 = relRow(ours, th); row.kl = klRow(th, ours);
+    let m1 = 0, m2 = 0;
+    for (let k = 0; k < V; k++) { const d = ours[k] - th[k]; m1 += d; m2 += d * d; }
+    m1 /= V; row.noise_sd = Math.sqrt(m2 / V - m1 * m1);
   }
   rowsOut.push(row);
 }
