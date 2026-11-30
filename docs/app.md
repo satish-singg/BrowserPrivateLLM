@@ -22,11 +22,19 @@ so the page and its worker can fetch only from this server and from Hugging Face
 ## Getting a model
 
 - **Download into the browser.** Two pinned files (`app/models.mjs`, checked against the pins in `config/models.json` by the tests): Qwen3-0.6B Q4_K_M (378 MiB, 4-bit, the smallest download) and Qwen3-0.6B Q8_0 (610 MiB, 8-bit, closest to the original weights). The chosen file is downloaded from Hugging Face into the browser's private storage (OPFS), resuming with a Range request after an interruption, and its SHA-256 is checked before it can be loaded. A resumed response must start where the stored part ends (checked when the server exposes `Content-Range`) and may not run past the model's size. Network errors and HTTP 408, 429 and 5xx are retried with backoff (up to 20 attempts); any other HTTP 4xx fails at once. **Cancel** stops a download (the part already stored is kept, so it can be resumed), the verification, or a load. The page asks the browser to keep the storage (`navigator.storage.persist()`). A stored model is loaded with one click after a reload, and can be deleted.
-- **A file from this computer.** Any Qwen3 Q8_0 GGUF picked with the file chooser is read in place; nothing is copied or uploaded.
+- **A file from this computer.** Any Qwen3 GGUF in Q8_0 or Q4_K_M picked with the file chooser is read in place, in 64 MiB slices; nothing is copied or uploaded.
 
 Loading replaces the current model: the old one is dropped first, so after a failed load no model is loaded. The stored file must have the catalog's size, and every read must return the bytes asked for. The model is copied into WebAssembly memory, so the stored file is closed when loading ends and can be deleted at any time.
 
 After the model is in the browser, the page makes no network requests: the conversation never leaves the tab.
+
+## The page
+
+- **Top bar.** A status pill shows the loaded model and its context ("Qwen3-0.6B Q4_K_M · 8K context"), or what is happening (downloading, loading, writing); clicking it opens the model panel. **New chat** clears the conversation.
+- **Model panel.** Shown until a model is loaded, then folded away (the status pill or its close button brings it back). One card per model with its quantisation, size, a size bar, whether it is stored and verified, and its actions (Download or Resume download, Load, Delete). Download progress shows the speed and the time left. Below: the context length, and opening a GGUF file from this computer.
+- **Chat.** Before the first message, four example prompts. Answers are rendered from Markdown (`markdown.mjs`): paragraphs, headings, lists, tables, quotes, inline code, and code blocks with their language and a Copy button. The model's text is parsed into plain objects and built into elements and text nodes; it is never inserted as HTML, so an answer cannot inject markup or script, and links are kept only for http and https and open in a new tab without a referrer. With "Think first" the reasoning streams into a box that folds to "Thought for N s" once the answer starts. Each answer ends with its statistics and a Copy button (the answer as Markdown).
+- **Message box.** Grows with the text; Enter sends and Shift+Enter starts a new line; the paperclip attaches files (dropping them on the page works too); Send turns into Stop while the model writes. Under it: Think first, sampling, the maximum answer length, and "Runs on this device". Errors show just above the box.
+- **Light and dark** follow the system setting; the layout works down to phone width.
 
 ## Attaching files
 
@@ -42,7 +50,8 @@ The whole file has to fit in the context, and the prompt is read at the engine's
 
 | File | Role |
 | --- | --- |
-| `index.html`, `main.mjs` | The page: model setup, context size, the chat view, attachments, Stop, New chat, settings |
+| `index.html`, `style.css`, `main.mjs` | The page: top bar, model panel, the chat view, attachments, Stop, New chat, settings |
+| `markdown.mjs` | Markdown of answers to DOM nodes, never through HTML |
 | `worker.mjs` | Coordinator worker: engine, download and verification, loading, generation |
 | `engine.mjs` | JavaScript host of the WebAssembly engine ([runtime.md](runtime.md)), shared with the Node tests |
 | `chat.mjs` | The Qwen3 chat template and sampling |

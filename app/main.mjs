@@ -1,107 +1,209 @@
 // main.mjs - the page: model setup and the chat view. All work happens in worker.mjs.
 import { QWEN3_SAMPLING, splitThinking, messageWithFiles, decodeAttachment, ATTACH_LIMITS } from './chat.mjs';
+import { parseMarkdown, toDom } from './markdown.mjs';
 
 const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 const worker = new Worker(new URL('./worker.mjs', import.meta.url), { type: 'module' });
 const messages = [];              // the conversation: { role, content }
-let loaded = false, storedModels = [], readingFiles = false;
-let pending = null;               // the running worker request: { rid, op }
-let turn = null;                  // the message being answered: { rid, raw, files, userMsg, userDiv, div, text }
+let loaded = null;                // { id, name, short, nCtx } of the loaded model
+let storedModels = [], readingFiles = false, setupOpen = true;
+let pending = null;               // the running worker request: { rid, op, label }
+let turn = null;                  // the message being answered
+let rate = null;                  // download speed: { phase, t0, d0 }
 const attached = [];              // { name, size, text } waiting to go with the next message
 const MiB = (b) => (b / 2 ** 20).toFixed(0);
+const KB = (b) => (b < 2 ** 20 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 2 ** 20).toFixed(1)} MiB`);
 let nextRid = 1;
 
-function request(type, fields = {}) {
+const SUGGESTIONS = [
+  ['Explain a concept', 'How does public-key encryption work? Explain it simply, with an example.'],
+  ['Write code', 'Write a Python function that checks whether a string is a palindrome, with a few tests.'],
+  ['Draft a message', 'Write a short, polite email asking my manager for a day off next Friday.'],
+  ['Brainstorm', 'Give me five ideas for a weekend project with a Raspberry Pi.'],
+];
+
+function request(type, fields = {}, label = '') {
   const rid = nextRid++;
-  pending = { rid, op: type };
+  pending = { rid, op: type, label };
   worker.postMessage({ type, rid, ...fields });
   refresh();
   return rid;
 }
 
 function setError(t) { $('err').textContent = t || ''; }
+
+function showSetup(open) {
+  setupOpen = open;
+  refresh();
+  if (open) window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
 function refresh() {
   const generating = pending?.op === 'generate';
   const working = !!pending;
   $('send').disabled = working || !loaded || readingFiles;
-  $('input').disabled = !loaded;
+  $('send').hidden = generating;
+  $('stop').hidden = !generating;
   $('stop').disabled = !generating;
+  $('input').disabled = !loaded;
+  $('input').placeholder = loaded ? `Message ${loaded.short}  (Enter to send, Shift+Enter for a new line)` : 'Load a model to start chatting';
   $('cancel').hidden = !(pending && (pending.op === 'download' || pending.op === 'load'));
   $('attachBtn').disabled = readingFiles;
-  $('newChat').disabled = working;
+  $('newChat').disabled = working || (!messages.length && !turn);
   for (const b of $('storedRow').querySelectorAll('button')) b.disabled = working;
   $('file').disabled = working;
+  $('setup').hidden = !(setupOpen || !loaded);
+  $('closeSetup').hidden = !loaded;
+  $('empty').hidden = !(loaded && !messages.length && !turn && $('setup').hidden);
+  const st = $('status');
+  st.classList.toggle('ready', !!loaded && !working);
+  st.classList.toggle('busy', working && pending.op !== 'init' && pending.op !== 'stored');
+  $('statusText').textContent =
+    pending?.op === 'download' ? 'Downloading…' : pending?.op === 'load' ? 'Loading the model…' :
+    generating ? `${loaded.short} · writing…` :
+    loaded ? `${loaded.short} · ${(loaded.nCtx / 1024).toFixed(0)}K context` : 'No model loaded';
 }
+
 function progress(phase, done, total) {
   $('progressBox').hidden = false;
   $('progress').value = total ? done / total : 0;
-  const what = { download: 'Downloading', verify: 'Verifying SHA-256 of', load: 'Loading' }[phase];
-  $('progressText').textContent = `${what} the model: ${MiB(done)} / ${MiB(total)} MiB`;
+  $('progressFill').style.width = `${total ? (100 * done) / total : 0}%`;
+  const now = performance.now();
+  if (!rate || rate.phase !== phase) rate = { phase, t0: now, d0: done };
+  let extra = '';
+  const dt = (now - rate.t0) / 1000;
+  if (phase === 'download' && dt > 1.5 && done > rate.d0) {
+    const bps = (done - rate.d0) / dt, left = (total - done) / bps;
+    extra = ` · ${(bps / 1e6).toFixed(1)} MB/s · ${left > 90 ? `${Math.round(left / 60)} min` : `${Math.max(1, Math.round(left))} s`} left`;
+  }
+  const what = { download: 'Downloading', verify: 'Checking the SHA-256 of', load: 'Loading' }[phase];
+  $('progressText').textContent = `${what} ${pending?.label || 'the model'}: ${MiB(done)} / ${MiB(total)} MiB${extra}`;
 }
 
 function renderStored() {
   const list = $('storedRow');
   list.textContent = '';
+  const biggest = Math.max(1, ...storedModels.map((m) => m.total));
   for (const m of storedModels) {
-    const row = document.createElement('div');
-    row.className = 'row model';
-    list.append(row);
-    const span = document.createElement('span');
-    span.textContent = m.verified ? `${m.name}: stored in this browser (${MiB(m.total)} MiB, verified)` :
-      m.size ? `${m.name}: ${MiB(m.size)} of ${MiB(m.total)} MiB downloaded` : `${m.name}: ${MiB(m.total)} MiB download from Hugging Face${m.note ? `, ${m.note}` : ''}`;
-    row.append(span);
-    const b = document.createElement('button');
-    if (m.verified) { b.textContent = 'Load'; b.className = 'primary'; b.onclick = () => { setError(); request('load', { from: 'opfs', id: m.id, nCtx: +$('nCtx').value }); }; }
-    else { b.textContent = m.size ? 'Resume download' : 'Download'; b.onclick = async () => {
-      setError();
-      try { await navigator.storage.persist(); } catch { /* best effort */ }
-      request('download', { id: m.id });
-    }; }
-    row.append(b);
-    if (m.size) {
-      const d = document.createElement('button');
-      d.textContent = 'Delete'; d.onclick = () => { setError(); request('delete', { id: m.id }); };
-      row.append(d);
+    const isLoaded = !!loaded && loaded.id === m.id;
+    const card = el('div', 'card' + (isLoaded ? ' loaded' : ''));
+    const name = el('div', 'name', m.family || m.name);
+    if (m.quant) name.append(el('span', 'badge', m.quant));
+    if (isLoaded) name.append(el('span', 'badge ok', 'loaded'));
+    else if (m.verified) name.append(el('span', 'badge ok', 'stored'));
+    const meta = el('div', 'meta', m.verified ? ['Stored in this browser, verified', m.note].filter(Boolean).join(' · ') :
+      m.size ? `${MiB(m.size)} of ${MiB(m.total)} MiB downloaded · can be resumed` : ['Download from Hugging Face', m.note].filter(Boolean).join(' · '));
+    const size = el('div', 'size');
+    const track = el('div', 'track'), fill = el('div', 'fill' + (m.verified ? ' stored' : ''));
+    fill.style.width = `${(100 * m.total) / biggest}%`;
+    track.append(fill);
+    size.append(track, el('span', '', `${MiB(m.total)} MiB`));
+    const actions = el('div', 'actions');
+    const b = el('button', 'primary');
+    b.type = 'button';
+    if (m.verified) {
+      b.textContent = 'Load';
+      b.onclick = () => { setError(); request('load', { from: 'opfs', id: m.id, nCtx: +$('nCtx').value }, m.name); };
+      b.hidden = isLoaded;
+    } else {
+      b.textContent = m.size ? 'Resume download' : 'Download';
+      b.onclick = async () => {
+        setError();
+        try { await navigator.storage.persist(); } catch { /* best effort */ }
+        request('download', { id: m.id }, m.name);
+      };
     }
+    actions.append(b);
+    if (m.size) {
+      const d = el('button', 'danger', 'Delete');
+      d.type = 'button'; d.title = 'Remove the stored file from this browser';
+      d.onclick = () => { setError(); request('delete', { id: m.id }); };
+      actions.append(d);
+    }
+    card.append(name, actions, meta, size);
+    list.append(card);
   }
   refresh();
 }
 
-function addMessage(role, text = '', files = []) {
-  const div = document.createElement('div');
-  div.className = 'msg ' + role;
-  if (role === 'assistant') div.innerHTML = '<div class="think" hidden></div><div class="answer"></div><div class="stats"></div>';
-  else {
-    if (files.length) {
-      const f = document.createElement('div');
-      f.className = 'files';
-      f.textContent = 'Attached: ' + files.map((x) => `${x.name} (${(x.size / 1024).toFixed(1)} KB)`).join(', ');
-      div.append(f);
-    }
-    div.append(document.createTextNode(text));
-  }
+// ---- chat view
+
+const nearBottom = () => window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 260;
+
+function addUser(text, files) {
+  const div = el('div', 'msg user');
+  if (files.length) div.append(el('div', 'files', 'Attached: ' + files.map((x) => `${x.name} (${KB(x.size)})`).join(', ')));
+  div.append(document.createTextNode(text));
   $('chat').append(div);
-  div.scrollIntoView({ block: 'end' });
+  div.scrollIntoView({ block: 'end', behavior: 'smooth' });
   return div;
 }
 
+function addAssistant() {
+  const div = el('div', 'msg assistant');
+  const think = el('details', 'think');
+  think.hidden = true;
+  think.append(el('summary', '', 'Thinking…'), el('div', 'thought'));
+  think.querySelector('summary').addEventListener('click', () => { if (turn?.div === div) turn.userToggled = true; });
+  const answer = el('div', 'answer');
+  const typing = el('span', 'typing');
+  typing.append(el('i'), el('i'), el('i'));
+  answer.append(typing);
+  const foot = el('div', 'foot');
+  const copy = el('button', 'copy', 'Copy');
+  copy.type = 'button'; copy.hidden = true; copy.title = 'Copy the answer as Markdown';
+  foot.append(el('span', 'stats'), copy);
+  div.append(think, answer, foot);
+  $('chat').append(div);
+  div.scrollIntoView({ block: 'end', behavior: 'smooth' });
+  return div;
+}
+
+function copyText(text, button) {
+  const label = button.textContent;
+  const done = (ok) => { button.textContent = ok ? 'Copied' : 'Copy failed'; setTimeout(() => { button.textContent = label; }, 1400); };
+  if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => done(true), () => done(false));
+  else done(false);
+}
+
+// Draw a reply: the reasoning (if any) folded in a details box, the answer as Markdown.
+function renderAnswer(t, final) {
+  const { thinking, answer } = splitThinking(t.text);
+  const think = t.div.querySelector('.think');
+  if (thinking) {
+    think.hidden = false;
+    think.querySelector('.thought').textContent = thinking;
+    if (!t.thinkEnd && (answer || final)) t.thinkEnd = performance.now();
+    if (!t.userToggled) think.open = !t.thinkEnd;           // open while it thinks, folded once it answers
+    think.querySelector('summary').textContent = t.thinkEnd ? `Thought for ${Math.max(1, Math.round((t.thinkEnd - t.t0) / 1000))} s` : 'Thinking…';
+  }
+  const box = t.div.querySelector('.answer');
+  if (answer || final) box.replaceChildren(toDom(document, parseMarkdown(answer), { onCopy: copyText }));
+  else if (thinking) box.replaceChildren();
+  return answer;
+}
+
+let drawQueued = false;
 function drawAssistant() {
-  const { thinking, answer } = splitThinking(turn.text);
-  const t = turn.div.querySelector('.think');
-  t.hidden = !thinking; t.textContent = thinking;
-  turn.div.querySelector('.answer').textContent = answer;
-  turn.div.scrollIntoView({ block: 'end' });
+  if (drawQueued) return;
+  drawQueued = true;
+  requestAnimationFrame(() => {
+    drawQueued = false;
+    if (!turn) return;
+    const stick = nearBottom();
+    renderAnswer(turn, false);
+    if (stick) window.scrollTo({ top: document.documentElement.scrollHeight });
+  });
 }
 
 function renderChips() {
   const c = $('chips');
   c.textContent = '';
   attached.forEach((f, i) => {
-    const chip = document.createElement('span');
-    chip.className = 'chip';
-    chip.textContent = `${f.name} (${(f.size / 1024).toFixed(1)} KB)`;
-    const x = document.createElement('button');
-    x.textContent = '×'; x.title = 'Remove'; x.onclick = () => { attached.splice(i, 1); renderChips(); };
+    const chip = el('span', 'chip', `${f.name} · ${KB(f.size)}`);
+    const x = el('button', '', '×');
+    x.type = 'button'; x.title = 'Remove'; x.onclick = () => { attached.splice(i, 1); renderChips(); };
     chip.append(x);
     c.append(chip);
   });
@@ -127,19 +229,26 @@ async function attachFiles(list) {
   refresh();
 }
 
+function grow() {
+  const t = $('input');
+  t.style.height = 'auto';
+  t.style.height = `${Math.min(240, t.scrollHeight)}px`;
+}
+
 function send() {
   const raw = $('input').value;
   const text = raw.trim();
   if ((!text && !attached.length) || !loaded || pending || readingFiles) return;
+  setError();
   const files = attached.splice(0);
-  $('input').value = '';
+  $('input').value = ''; grow();
   renderChips();
   const userMsg = { role: 'user', content: messageWithFiles(text, files) };
   messages.push(userMsg);
-  const userDiv = addMessage('user', text, files);
+  const userDiv = addUser(text, files);
   const thinking = $('thinking').checked;
   const sampling = $('sampling').value === 'greedy' ? { greedy: true } : (thinking ? QWEN3_SAMPLING.thinking : QWEN3_SAMPLING.plain);
-  turn = { raw, files, userMsg, userDiv, div: addMessage('assistant'), text: '' };
+  turn = { raw, files, userMsg, userDiv, div: addAssistant(), text: '', t0: performance.now() };
   turn.rid = request('generate', { messages, thinking, sampling, maxTokens: Math.max(16, Math.min(3000, +$('maxTokens').value || 512)) });
 }
 
@@ -148,9 +257,21 @@ function withdraw() {
   const i = messages.indexOf(turn.userMsg);
   if (i >= 0) messages.splice(i, 1);
   turn.userDiv.remove(); turn.div.remove();
-  if (!$('input').value) $('input').value = turn.raw;
+  if (!$('input').value) { $('input').value = turn.raw; grow(); }
   attached.unshift(...turn.files);
   renderChips();
+  turn = null;
+}
+
+function finishTurn(s) {
+  const div = turn.div;
+  const answer = renderAnswer(turn, true);
+  messages.push({ role: 'assistant', content: turn.text });
+  div.querySelector('.stats').textContent = `${s.tokens} tokens at ${s.tokensPerSecond.toFixed(1)} tokens/s · prompt ${s.promptTokens} tokens ` +
+    `(${s.promptTokens - s.reused} read in ${s.prefillSeconds.toFixed(1)} s) · context ${s.contextUsed} / ${s.nCtx}${s.stopped ? ' · stopped' : ''}`;
+  const copy = div.querySelector('.foot .copy');
+  copy.hidden = !answer;
+  copy.onclick = () => copyText(answer, copy);
   turn = null;
 }
 
@@ -159,36 +280,38 @@ worker.onmessage = (e) => {
   const mine = !!pending && m.rid === pending.rid;
   const isTurn = turn && m.rid === turn.rid;
   switch (m.type) {
-    case 'ready': $('engineInfo').textContent = `engine: WebAssembly ${m.build === 'simd' ? 'SIMD128' : 'scalar'}, one thread`; break;
+    case 'ready': $('engineInfo').textContent = `Engine: WebAssembly ${m.build === 'simd' ? 'SIMD128' : 'scalar'}, one thread`; break;
     case 'stored': storedModels = m.models; renderStored(); break;
-    case 'progress': progress(m.phase, m.done, m.total); break;
-    case 'downloaded': $('progressText').textContent = 'Downloaded and verified.'; break;
-    case 'loaded':
-      loaded = true;
-      $('progressBox').hidden = true;
-      $('modelInfo').textContent = `${m.name}: ${m.hp.nLayer} layers, width ${m.hp.nEmbd}, vocabulary ${m.hp.nVocab}; loaded in ${m.seconds.toFixed(1)} s; ` +
+    case 'progress':
+      if (!setupOpen) showSetup(true);
+      progress(m.phase, m.done, m.total);
+      break;
+    case 'downloaded': $('progressText').textContent = 'Downloaded and verified. Load it to start chatting.'; rate = null; break;
+    case 'loaded': {
+      const c = m.id && storedModels.find((x) => x.id === m.id);
+      loaded = { id: m.id, name: m.name, short: c ? `${c.family || c.name}${c.quant ? ` ${c.quant.split(' ')[0]}` : ''}` : m.name.replace(/\.gguf$/i, ''), nCtx: m.nCtx };
+      $('progressBox').hidden = true; rate = null;
+      $('modelInfo').textContent = `Loaded ${m.name}: ${m.hp.nLayer} layers, width ${m.hp.nEmbd}, vocabulary ${m.hp.nVocab}; loaded in ${m.seconds.toFixed(1)} s; ` +
         `context ${m.nCtx} tokens${m.nCtx < m.requestedCtx ? ` (the model's trained context; ${m.requestedCtx} was asked for)` : ''}; ` +
         `${MiB(m.memoryMiB * 2 ** 20)} MiB of WebAssembly memory`;
+      setupOpen = false;
+      renderStored();
       $('input').focus();
       break;
-    case 'unloaded': loaded = false; $('modelInfo').textContent = ''; break;
+    }
+    case 'unloaded': loaded = null; $('modelInfo').textContent = ''; renderStored(); break;
     case 'prompt': if (isTurn) turn.div.querySelector('.stats').textContent = `reading the prompt: ${m.done} / ${m.total} tokens`; break;
     case 'token': if (isTurn) { turn.div.querySelector('.stats').textContent = ''; turn.text += m.text; drawAssistant(); } break;
-    case 'done': {
+    case 'done':
       if (!isTurn) break;
-      const s = m.stats;
-      if (s.stopped && !turn.text) { withdraw(); break; }     // stopped before any answer: as if it was never sent
-      messages.push({ role: 'assistant', content: turn.text });
-      turn.div.querySelector('.stats').textContent = `${s.tokens} tokens at ${s.tokensPerSecond.toFixed(1)} tokens/s; prompt ${s.promptTokens} tokens ` +
-        `(${s.promptTokens - s.reused} computed in ${s.prefillSeconds.toFixed(1)} s); context ${s.contextUsed} / ${s.nCtx}${s.stopped ? '; stopped' : ''}`;
-      turn = null;
+      if (m.stats.stopped && !turn.text) { withdraw(); break; }     // stopped before any answer: as if never sent
+      finishTurn(m.stats);
       break;
-    }
     case 'error':
       if (!(m.stopped && m.op !== 'generate')) setError(m.message);
       else $('progressText').textContent = m.message.replace(/^./, (c) => c.toUpperCase()) + (m.op === 'download' ? '; it can be resumed' : '');
       if (m.op === 'generate' && isTurn) withdraw();
-      if (m.op === 'load' || m.op === 'download') $('progressBox').hidden = !m.stopped;
+      if (m.op === 'load' || m.op === 'download') { $('progressBox').hidden = !m.stopped; rate = null; setupOpen = true; }
       break;
   }
   if (mine && m.type === 'finished') {
@@ -199,17 +322,43 @@ worker.onmessage = (e) => {
   refresh();
 };
 
+// ---- wiring
 $('send').onclick = send;
-$('input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+$('input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
+$('input').addEventListener('input', grow);
 $('stop').onclick = () => worker.postMessage({ type: 'stop' });
 $('cancel').onclick = () => worker.postMessage({ type: 'stop' });
-$('newChat').onclick = () => { if (pending) return; messages.length = 0; $('chat').textContent = ''; request('reset'); };
-$('file').onchange = () => { const f = $('file').files[0]; $('file').value = ''; if (f) { setError(); request('load', { from: 'file', file: f, nCtx: +$('nCtx').value }); } };
+$('status').onclick = () => showSetup(!setupOpen || !loaded);
+$('closeSetup').onclick = () => showSetup(false);
+$('newChat').onclick = () => {
+  if (pending) return;
+  messages.length = 0; $('chat').textContent = ''; setError();
+  request('reset');
+  $('input').focus();
+};
+$('file').onchange = () => {
+  const f = $('file').files[0];
+  $('file').value = '';
+  if (f) { setError(); request('load', { from: 'file', file: f, nCtx: +$('nCtx').value }, f.name); }
+};
 $('attachBtn').onclick = () => $('attach').click();
 $('attach').onchange = async () => { const files = [...$('attach').files]; $('attach').value = ''; await attachFiles(files); };
+for (const [title, prompt] of SUGGESTIONS) {
+  const b = el('button');
+  b.type = 'button';
+  b.append(el('b', '', title), el('span', '', prompt));
+  b.onclick = () => { $('input').value = prompt; grow(); send(); };
+  $('suggestions').append(b);
+}
 const carriesFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
-document.addEventListener('dragover', (e) => { if (carriesFiles(e)) e.preventDefault(); });
-document.addEventListener('drop', (e) => { if (!carriesFiles(e)) return; e.preventDefault(); if (e.dataTransfer.files.length) attachFiles([...e.dataTransfer.files]); });
+document.addEventListener('dragover', (e) => { if (carriesFiles(e)) { e.preventDefault(); document.body.classList.add('dropping'); } });
+document.addEventListener('dragleave', (e) => { if (!e.relatedTarget) document.body.classList.remove('dropping'); });
+document.addEventListener('drop', (e) => {
+  document.body.classList.remove('dropping');
+  if (!carriesFiles(e)) return;
+  e.preventDefault();
+  if (e.dataTransfer.files.length) attachFiles([...e.dataTransfer.files]);
+});
 
 // start: the engine, then what is stored
 (async () => {

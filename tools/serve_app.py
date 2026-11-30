@@ -27,7 +27,8 @@ CSP = "; ".join([
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map,
-                      ".mjs": "text/javascript", ".js": "text/javascript", ".wasm": "application/wasm", ".html": "text/html"}
+                      ".mjs": "text/javascript", ".js": "text/javascript", ".wasm": "application/wasm", ".html": "text/html",
+                      ".css": "text/css"}
 
     def __init__(self, *a, **k):
         super().__init__(*a, directory=ROOT, **k)

@@ -5,6 +5,8 @@ export const MODELS = [
   {
     id: 'qwen3-0.6b-q4_k_m',
     name: 'Qwen3-0.6B (Q4_K_M, 4-bit)',
+    family: 'Qwen3-0.6B',
+    quant: 'Q4_K_M · 4-bit',
     note: 'smallest download',
     licence: 'Apache-2.0',
     url: 'https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf',
@@ -14,6 +16,8 @@ export const MODELS = [
   {
     id: 'qwen3-0.6b-q8_0',
     name: 'Qwen3-0.6B (Q8_0, 8-bit)',
+    family: 'Qwen3-0.6B',
+    quant: 'Q8_0 · 8-bit',
     note: 'closest to the original weights',
     licence: 'Apache-2.0',
     url: 'https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q8_0.gguf',

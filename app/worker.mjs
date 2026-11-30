@@ -47,7 +47,7 @@ async function stored(post) {
     let size = 0, verified = false;
     try { size = (await (await dir.getFileHandle(`${m.id}.gguf`)).getFile()).size; } catch { /* not there */ }
     try { verified = (await (await (await dir.getFileHandle(`${m.id}.verified`)).getFile()).text()) === m.sha256 && size === m.size; } catch { /* no marker */ }
-    out.push({ id: m.id, name: m.name, note: m.note, size, total: m.size, verified });
+    out.push({ id: m.id, name: m.name, family: m.family, quant: m.quant, note: m.note, size, total: m.size, verified });
   }
   post({ type: 'stored', models: out });
 }
@@ -153,8 +153,15 @@ async function load(post, msg) {
     source = { size: m.size, async read(off, len) { const b = new Uint8Array(len); const n = h.read(b, { at: off }); return n === len ? b : b.subarray(0, n); } };
     label = m.name;
   } else if (msg.from === 'file' && msg.file instanceof Blob) {
-    const f = msg.file;
-    source = { size: f.size, async read(off, len) { return new Uint8Array(await f.slice(off, off + len).arrayBuffer()); } };
+    const f = msg.file, AHEAD = 64 << 20;
+    let at = 0, buf = new Uint8Array(0);        // reads ahead in large slices: one slice per chunk is slow
+    source = { size: f.size, async read(off, len) {
+      if (off < at || off + len > at + buf.length) {
+        at = off;
+        buf = new Uint8Array(await f.slice(off, Math.min(f.size, off + Math.max(len, AHEAD))).arrayBuffer());
+      }
+      return buf.subarray(off - at, off - at + len);
+    } };
     label = f.name;
   } else throw new Error('load needs {from: "opfs", id} or {from: "file", file}');
   try {
@@ -171,7 +178,7 @@ async function load(post, msg) {
     const ids = ['<|im_end|>', '<|endoftext|>'].map((t) => e.tokenId(t)).filter((x) => x >= 0);
     if (!ids.length) throw new Error('this model has no <|im_end|> token; it is not a Qwen3 chat model');
     engine = e; stopIds = ids; nCtx = hp.nCtx; ctx = [];
-    post({ type: 'loaded', name: label, hp, build, seconds: (performance.now() - t0) / 1000, nCtx, requestedCtx: want,
+    post({ type: 'loaded', id: msg.from === 'opfs' ? msg.id : null, name: label, hp, build, seconds: (performance.now() - t0) / 1000, nCtx, requestedCtx: want,
       memoryMiB: e.mem.buffer.byteLength / 2 ** 20 });
   } finally { close(); }
 }

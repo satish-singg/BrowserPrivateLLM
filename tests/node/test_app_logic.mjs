@@ -12,6 +12,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { Sha256 } from '../../app/sha256.mjs';
+import { parseMarkdown } from '../../app/markdown.mjs';
 import { renderQwen3, partsText, sample, argmax, splitThinking, messageWithFiles, decodeAttachment, ATTACHMENT_NOTE } from '../../app/chat.mjs';
 
 const [py, llamaDir] = process.argv.slice(2);
@@ -98,6 +99,23 @@ print(json.dumps(out))
     return !f || m.url !== `${cfg.hf_endpoint}/${f.repo}/resolve/${f.revision}/${f.path}` || m.size !== f.size || m.sha256 !== f.sha256;
   });
   check(MODELS.length >= 2 && !bad.length, `every model in app/models.mjs matches its pin in config/models.json (${bad.map((m) => m.id).join(', ') || 'all'})`);
+}
+
+// ---- Markdown as models write it, parsed to plain objects (never HTML)
+{
+  const md = parseMarkdown('# Title\n\nSome **bold** and *it* and `a*b` and snake_case_name.\n\n```python\nprint("<b>x</b>")\n```\n\n' +
+    '1. one\n2. two\n   - nested\n\n| a | b |\n|---|:-:|\n| 1 | <script> |\n\n> quoted\n\n[site](https://example.com) [bad](javascript:alert(1)) \\*not em\\*\n\n```js\nstill open');
+  const types = md.map((b) => b.type).join(',');
+  check(types === 'heading,para,code,list,table,quote,para,code', `block structure (${types})`);
+  const p = md[1].inline.map((n) => n.t).join(',');
+  check(p === 'text,b,text,i,text,code,text' && md[1].inline[6].v === ' and snake_case_name.', `emphasis, inline code and snake_case (${p})`);
+  check(md[2].lang === 'python' && md[2].text === 'print("<b>x</b>")' && !md[2].open, 'a fenced code block keeps its text literally, with its language');
+  check(md[3].ordered && md[3].items.length === 2 && md[3].items[1].blocks[0]?.type === 'list', 'ordered list with a nested list');
+  check(md[4].align.join() === 'left,center' && md[4].rows[0][1][0].v === '<script>', 'table with alignment; cell text stays text');
+  const links = md[6].inline.filter((n) => n.t === 'a');
+  check(links[0].href === 'https://example.com' && links[1].href === null && md[6].inline.at(-1).v.endsWith('*not em*'),
+        'http(s) links kept, other schemes dropped, escaped asterisks stay literal');
+  check(md[7].open && md[7].text === 'still open', 'an unterminated fence (a streaming answer) is an open code block');
 }
 
 // ---- attachments

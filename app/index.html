@@ -3,82 +3,103 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>BrowsePrivateLLM</title>
-<style>
-  :root { --bg: #f7f7f5; --panel: #fff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e3e2dd; --accent: #2f5d50; --think: #8a8a84; }
-  @media (prefers-color-scheme: dark) { :root { --bg: #161615; --panel: #1f1f1d; --ink: #ecece8; --muted: #9a9a93; --line: #33332f; --accent: #7fb8a6; --think: #8d8d86; } }
-  * { box-sizing: border-box; }
-  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
-  main { max-width: 860px; margin: 0 auto; padding: 20px 16px 140px; }
-  header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  h1 { font-size: 20px; margin: 0; }
-  .muted { color: var(--muted); font-size: 13px; }
-  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin: 14px 0; }
-  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  .model + .model { margin-top: 8px; }
-  button, select, input[type=number] { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 8px; padding: 6px 12px; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  button:disabled { opacity: .5; }
-  progress { width: 100%; height: 8px; }
-  #chat .msg { margin: 14px 0; white-space: pre-wrap; word-wrap: break-word; scroll-margin-bottom: 190px; }
-  #chat .user { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
-  #chat .think { color: var(--think); font-size: 13px; border-left: 3px solid var(--line); padding-left: 10px; margin-bottom: 6px; }
-  #chat .stats { color: var(--muted); font-size: 12px; margin-top: 4px; }
-  footer { position: fixed; left: 0; right: 0; bottom: 0; background: var(--bg); border-top: 1px solid var(--line); }
-  footer .inner { max-width: 860px; margin: 0 auto; padding: 10px 16px; }
-  textarea { width: 100%; font: inherit; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--panel); color: var(--ink); resize: vertical; min-height: 52px; }
-  .err { color: #b3261e; }
-  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
-  .chip { border: 1px solid var(--line); border-radius: 14px; padding: 2px 4px 2px 10px; font-size: 13px; background: var(--panel); }
-  .chip button { border: 0; padding: 0 6px; background: none; }
-  .files { color: var(--muted); font-size: 13px; margin-bottom: 4px; }
-</style>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232f6f5e'/%3E%3Cpath d='M10 15v-3a6 6 0 0 1 12 0v3' fill='none' stroke='white' stroke-width='2.5'/%3E%3Crect x='8' y='15' width='16' height='11' rx='2.5' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
-<main>
-  <header>
-    <h1>BrowsePrivateLLM</h1>
-    <span class="muted" id="engineInfo">starting the engine...</span>
-  </header>
-
-  <section class="panel" id="setup">
-    <div id="storedRow"></div>
-    <div class="row" style="margin-top:10px">
-      <label class="muted">or use a GGUF file from this computer: <input type="file" id="file" accept=".gguf"></label>
+<header class="top">
+  <div class="top-inner">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8"/><path d="M10 15v-3a6 6 0 0 1 12 0v3" fill="none" stroke="currentColor" stroke-width="2.5"/><rect x="8" y="15" width="16" height="11" rx="2.5" fill="currentColor"/></svg>
+      <span>BrowsePrivateLLM</span>
     </div>
-    <div class="row" style="margin-top:10px">
-      <label class="muted">context <select id="nCtx">
-        <option value="4096">4,096 tokens (about 1.1 GB of memory)</option>
-        <option value="8192" selected>8,192 tokens (about 1.6 GB)</option>
-        <option value="16384">16,384 tokens (about 2.5 GB)</option>
-      </select></label>
-      <span class="muted">applies when a model is loaded</span>
-    </div>
-    <div id="progressBox" hidden style="margin-top:10px"><div class="row"><span class="muted" id="progressText"></span><button id="cancel" hidden>Cancel</button></div><progress id="progress" max="1" value="0"></progress></div>
-    <div class="muted" id="modelInfo" style="margin-top:8px"></div>
-    <div class="err" id="err"></div>
-  </section>
-
-  <div id="chat"></div>
-</main>
-<footer><div class="inner">
-  <div class="chips" id="chips"></div>
-  <textarea id="input" placeholder="Load a model, then type a message (Enter to send, Shift+Enter for a new line)" disabled></textarea>
-  <div class="row" style="margin-top:6px; justify-content: space-between">
-    <div class="row">
-      <label class="muted"><input type="checkbox" id="thinking"> think first</label>
-      <label class="muted">sampling <select id="sampling"><option value="recommended">recommended</option><option value="greedy">greedy</option></select></label>
-      <label class="muted">max tokens <input type="number" id="maxTokens" value="512" min="16" max="3000" step="16" style="width:80px"></label>
-    </div>
-    <div class="row">
-      <input type="file" id="attach" multiple hidden><button id="attachBtn" title="Attach text files (UTF-8, up to 2 MiB each, 4 MiB and 16 files in all): read here in the browser and added to your message">Attach files</button>
-      <button id="newChat">New chat</button>
-      <button id="stop" disabled>Stop</button>
-      <button id="send" class="primary" disabled>Send</button>
+    <button class="status" id="status" type="button" title="Models and settings">
+      <span class="dot"></span><span id="statusText">No model loaded</span>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+    </button>
+    <div class="top-actions">
+      <button id="newChat" class="ghost" type="button" title="Start a new conversation">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.8" fill="none"/></svg>New chat
+      </button>
     </div>
   </div>
-  <div class="muted" style="margin-top:4px">Everything runs in this tab. After the model is stored, nothing you type or attach leaves this computer: attached text files are read here and added to your message.</div>
-</div></footer>
+</header>
+
+<main>
+  <section class="setup" id="setup">
+    <div class="setup-head">
+      <div>
+        <h1>Run an open model in this browser</h1>
+        <p class="lead">Pick a model. It downloads once, is checked against its published SHA-256, and stays in this browser. Then everything runs on this computer: nothing you type or attach is sent anywhere.</p>
+      </div>
+      <button class="ghost close" id="closeSetup" type="button" title="Back to the chat" hidden>&times;</button>
+    </div>
+
+    <div class="cards" id="storedRow"></div>
+
+    <div class="progress" id="progressBox" hidden>
+      <div class="progress-row"><span id="progressText"></span><button id="cancel" class="ghost small" type="button" hidden>Cancel</button></div>
+      <div class="bar"><div id="progressFill"></div></div>
+      <progress id="progress" max="1" value="0" hidden></progress>
+    </div>
+
+    <div class="options">
+      <label class="field">
+        <span>Context length</span>
+        <select id="nCtx">
+          <option value="4096">4,096 tokens · about 1.1 GB of memory</option>
+          <option value="8192" selected>8,192 tokens · about 1.6 GB</option>
+          <option value="16384">16,384 tokens · about 2.5 GB</option>
+        </select>
+        <small>How much of the conversation the model sees. Applies the next time a model is loaded.</small>
+      </label>
+      <label class="field file">
+        <span>Or open a GGUF file from this computer</span>
+        <input type="file" id="file" accept=".gguf">
+        <small>Qwen3 models in Q8_0 or Q4_K_M. The file is read in place, not copied or uploaded.</small>
+      </label>
+    </div>
+
+    <div class="model-info" id="modelInfo"></div>
+    <div class="engine" id="engineInfo">Starting the engine…</div>
+  </section>
+
+  <section class="empty" id="empty" hidden>
+    <h2>What can I help with?</h2>
+    <p>Running on this computer. Try one of these, or attach a text file and ask about it.</p>
+    <div class="suggestions" id="suggestions"></div>
+  </section>
+
+  <div id="chat" aria-live="polite"></div>
+</main>
+
+<footer class="composer">
+  <div class="composer-inner">
+    <div class="err" id="err" role="alert"></div>
+    <div class="chips" id="chips"></div>
+    <div class="box">
+      <input type="file" id="attach" multiple hidden>
+      <button id="attachBtn" class="icon" type="button" title="Attach text files (UTF-8: up to 2 MiB each, 4 MiB and 16 files in all). They are read here and added to your message.">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13.5 6.5l-6 6a1.8 1.8 0 0 0 2.5 2.5l6.2-6.2a3.4 3.4 0 0 0-4.8-4.8L5.2 10.2a5 5 0 0 0 7 7l5-5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      </button>
+      <textarea id="input" rows="1" placeholder="Load a model to start chatting" disabled></textarea>
+      <button id="stop" class="icon round stop" type="button" title="Stop" disabled hidden>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="6" width="8" height="8" rx="1.5" fill="currentColor"/></svg>
+      </button>
+      <button id="send" class="icon round send" type="button" title="Send (Enter)" disabled>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5 9l5-5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
+    <div class="settings">
+      <label class="toggle" title="The model reasons step by step before answering (slower, often better for maths and logic)"><input type="checkbox" id="thinking"><span></span>Think first</label>
+      <label>Sampling <select id="sampling"><option value="recommended">recommended</option><option value="greedy">greedy (repeatable)</option></select></label>
+      <label>Max length <input type="number" id="maxTokens" value="512" min="16" max="3000" step="16"> tokens</label>
+      <span class="private"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 7V5.5a3 3 0 0 1 6 0V7" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="4" y="7" width="8" height="6" rx="1.4" fill="currentColor"/></svg>Runs on this device</span>
+    </div>
+  </div>
+</footer>
 <script type="module" src="main.mjs"></script>
 </body>
 </html>

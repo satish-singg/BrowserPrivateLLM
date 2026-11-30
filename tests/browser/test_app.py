@@ -96,7 +96,7 @@ try:
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
         base = f"http://127.0.0.1:{port}/app/"
         page.goto(base)
-        page.wait_for_function("() => document.getElementById('engineInfo').textContent.includes('engine:')", timeout=30000)
+        page.wait_for_function("() => document.getElementById('engineInfo').textContent.includes('Engine:')", timeout=30000)
         check("SIMD128" in page.text_content("#engineInfo"), f"engine started: {page.text_content('#engineInfo')}")
 
         # 0. CSP
@@ -130,7 +130,7 @@ try:
         st1 = chat(page, "Hello there", 1)
         st2 = chat(page, "And again", 2)
         check("32 tokens" in st1 and "32 tokens" in st2, f"two turns generated: [{st1}] [{st2}]")
-        reused = int(st2.split("prompt ")[1].split(" tokens")[0]) - int(st2.split("(")[1].split(" computed")[0])
+        reused = int(st2.split("prompt ")[1].split(" tokens")[0]) - int(st2.split("(")[1].split(" read in")[0])
         check(reused > 0, f"second turn reused {reused} tokens of the KV cache")
 
         # 2b. attach a text file: it goes into the prompt, the message shows it, the chip is cleared
