@@ -46,10 +46,13 @@ struct bpl_qwen3 {
     int8_t *xq;
     float *xd;                            // Q8_K activation scales and block sums
     int16_t *bs;
+    u8 *base; u64 total;                  // the whole model memory, which caller buffers must not overlap
 };
 
 // ---------------------------------------------------------------- small helpers
 
+// The reason text of the last plan/create failure. Planning and creation run on one thread at a time
+// (the coordinator in the browser; one test thread natively); the compute functions do not touch it.
 static char g_why[192];
 
 static u32 slen(const char *s) { u32 n = 0; while (s[n]) n++; return n; }
@@ -280,7 +283,11 @@ int bpl_qwen3_create(void *mem, uint64_t bytes, const bpl_gguf *g, const bpl_qwe
             u32 nb = kind_bytes(x->kind, x->rows, x->K);
             int r = x->kind == K_Q8 ? bpl_tensor_init_q8_0(x->t, x->dst, nb, x->rows, x->K, BPL_LAYOUT_GGUF)
                                     : bpl_tensor_init_k(x->t, x->dst, nb, x->rows, x->K, x->kind);
-            if (r) return why(w, r, "cannot create tensor ", x->name, " (is the model memory inside the arena?)");
+            if (r) {                                       // retire the tensors already registered
+                for (u32 j = 0; j < i; j++) if (m->w[j].kind != K_F32) bpl_tensor_invalidate(m->w[j].t);
+                m->magic = 0;
+                return why(w, r, "cannot create tensor ", x->name, " (is the model memory inside the arena?)");
+            }
             p += up(nb, 64);
         } else {
             p += up(4ull * x->K, 64);
@@ -295,6 +302,7 @@ int bpl_qwen3_create(void *mem, uint64_t bytes, const bpl_gguf *g, const bpl_qwe
     m->xq = (int8_t *) (b + L.act_xq);
     m->xd = (float *) (b + L.act_xd); m->bs = (int16_t *) (b + L.act_bs);
     m->stage = b + L.stage; m->stage_bytes = STAGE_BYTES;
+    m->base = b; m->total = L.total;
     *out = m;
     return BPL_OK;
 }
@@ -450,7 +458,7 @@ static int attn_block(bpl_qwen3 *m, u32 il, const float *x, u32 n, u32 pos0, flo
     const bpl_qwen3_hparams *hp = &m->hp;
     const u32 D = hp->n_embd, HD = hp->head_dim, NH = hp->n_head, NKV = hp->n_head_kv, grp = NH / NKV;
     const u32 Q = NH * HD, KVD = NKV * HD;
-    if (pos0 + n > m->o.n_ctx || n > m->o.n_batch) return BPL_E_RANGE;
+    if ((u64) pos0 + n > m->o.n_ctx || n == 0 || n > m->o.n_batch) return BPL_E_RANGE;
     const float *wn = (const float *) W(m, il, L_ATTN_NORM)->dst;
     for (u32 r = 0; r < n; r++) rmsnorm(x + (u64) r * D, wn, m->xn + (u64) r * D, D, hp->eps);
     int rc;
@@ -581,15 +589,26 @@ int32_t bpl_argmax(const float *x, uint32_t n) {
 
 // ---------------------------------------------------------------- sub-layer entry points
 
+// Caller buffers of the sub-layer functions: present, and outside the model's own memory (weights, KV
+// cache, activations), so a wrong pointer can never overwrite the model. Row counts are bounded by
+// n_batch where the internal activation buffers are used; their sizes are the caller's contract.
+static int buf_ok(const bpl_qwen3 *m, const void *p, u64 bytes) {
+    const uintptr_t a = (uintptr_t) p, b0 = (uintptr_t) m->base;
+    return p && a + bytes >= a && (a + bytes <= b0 || a >= b0 + m->total);
+}
+
 int bpl_qwen3_embed(bpl_qwen3 *m, const int32_t *tokens, uint32_t n, float *out) {
     if (!usable(m)) return BPL_E_STATE;
+    if (n == 0 || n > (1u << 20)) return BPL_E_RANGE;
+    if (!buf_ok(m, tokens, 4ull * n) || !buf_ok(m, out, 4ull * n * m->hp.n_embd)) return BPL_E_BOUNDS;
     return embed_rows(m, tokens, n, out);
 }
 
 int bpl_qwen3_attention(bpl_qwen3 *m, uint32_t il, const float *x, uint32_t n, uint32_t pos0, float *core, float *out) {
     if (!usable(m)) return BPL_E_STATE;
-    if (il >= m->hp.n_layer || n > m->o.n_batch) return BPL_E_RANGE;
+    if (il >= m->hp.n_layer || n == 0 || n > m->o.n_batch || (u64) pos0 + n > m->o.n_ctx) return BPL_E_RANGE;
     const u32 D = m->hp.n_embd, Q = m->hp.n_head * m->hp.head_dim;
+    if (!buf_ok(m, x, 4ull * n * D) || !buf_ok(m, out, 4ull * n * D) || (core && !buf_ok(m, core, 4ull * n * Q))) return BPL_E_BOUNDS;
     copy_bytes(m->xin, x, 4ull * n * D);
     int rc = attn_block(m, il, m->xin, n, pos0, m->o_);
     if (rc) return rc;
@@ -600,8 +619,9 @@ int bpl_qwen3_attention(bpl_qwen3 *m, uint32_t il, const float *x, uint32_t n, u
 
 int bpl_qwen3_ffn(bpl_qwen3 *m, uint32_t il, const float *x, uint32_t n, float *core, float *out) {
     if (!usable(m)) return BPL_E_STATE;
-    if (il >= m->hp.n_layer || n > m->o.n_batch) return BPL_E_RANGE;
+    if (il >= m->hp.n_layer || n == 0 || n > m->o.n_batch) return BPL_E_RANGE;
     const u32 D = m->hp.n_embd;
+    if (!buf_ok(m, x, 4ull * n * D) || !buf_ok(m, out, 4ull * n * D) || (core && !buf_ok(m, core, 4ull * n * m->hp.n_ff))) return BPL_E_BOUNDS;
     copy_bytes(m->xin, x, 4ull * n * D);
     int rc = ffn_block(m, il, m->xin, n, m->o_);
     if (rc) return rc;
@@ -612,8 +632,9 @@ int bpl_qwen3_ffn(bpl_qwen3 *m, uint32_t il, const float *x, uint32_t n, float *
 
 int bpl_qwen3_project(bpl_qwen3 *m, uint32_t il, int which, const float *in, uint32_t n, float *out) {
     if (!usable(m)) return BPL_E_STATE;
-    if (il >= m->hp.n_layer || n > m->o.n_batch || (which != 0 && which != 1)) return BPL_E_RANGE;
+    if (il >= m->hp.n_layer || n == 0 || n > m->o.n_batch || (which != 0 && which != 1)) return BPL_E_RANGE;
     wt *w = W(m, il, which ? L_DOWN : L_O);
+    if (!buf_ok(m, in, 4ull * n * w->K) || !buf_ok(m, out, 4ull * n * m->hp.n_embd)) return BPL_E_BOUNDS;
     float *buf = which ? m->g : m->att;
     copy_bytes(buf, in, 4ull * n * w->K);
     int rc = matmul(m, w, buf, n, m->o_);
@@ -625,6 +646,8 @@ int bpl_qwen3_project(bpl_qwen3 *m, uint32_t il, int which, const float *in, uin
 int bpl_qwen3_final_norm(bpl_qwen3 *m, const float *x, uint32_t n, float *out) {
     if (!usable(m)) return BPL_E_STATE;
     const u32 D = m->hp.n_embd;
+    if (n == 0 || n > (1u << 20)) return BPL_E_RANGE;
+    if (!buf_ok(m, x, 4ull * n * D) || !buf_ok(m, out, 4ull * n * D)) return BPL_E_BOUNDS;
     for (u32 r = 0; r < n; r++) rmsnorm(x + (u64) r * D, (const float *) m->w[1].dst, out + (u64) r * D, D, m->hp.eps);
     return BPL_OK;
 }
@@ -632,6 +655,8 @@ int bpl_qwen3_final_norm(bpl_qwen3 *m, const float *x, uint32_t n, float *out) {
 int bpl_qwen3_lm_head(bpl_qwen3 *m, const float *xn, uint32_t n, float *logits) {
     if (!usable(m)) return BPL_E_STATE;
     const u32 D = m->hp.n_embd;
+    if (n == 0 || n > (1u << 20)) return BPL_E_RANGE;
+    if (!buf_ok(m, xn, 4ull * n * D) || !buf_ok(m, logits, 4ull * n * m->hp.n_vocab)) return BPL_E_BOUNDS;
     for (u32 r = 0; r < n; r++) {
         copy_bytes(m->xn, xn + (u64) r * D, 4ull * D);
         int rc = head_row(m, m->xn, logits + (u64) r * m->hp.n_vocab);

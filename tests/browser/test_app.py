@@ -104,6 +104,17 @@ try:
         wcsp = page.request.get(base + "chat.mjs").headers.get("content-security-policy", "")
         check("connect-src 'self' https://huggingface.co" in csp and csp == wcsp and "object-src 'none'" in csp,
               "the Content-Security-Policy is sent with the page and its scripts")
+        import http.client
+        served_paths = []
+        for path in ("/app/../tools/serve_app.py", "/app/%2e%2e/tools/serve_app.py", "/app/..%2fconfig/models.json",
+                     "/build/../config/models.json", "/app/%2E%2E%2F%2E%2E%2Fetc%2Fpasswd", "/app//../README.md",
+                     "/build/test_qwen3", "/app/..\\README.md"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("GET", path)
+            st = conn.getresponse().status
+            conn.close()
+            if st != 404: served_paths.append(f"{path}: {st}")
+        check(not served_paths, f"the server refuses paths outside app/ and build/*.wasm, however encoded ({served_paths or 'all 404'})")
         n_err = len(errors)
         blocked = page.evaluate("fetch('https://example.com/').then(() => 'sent', () => 'blocked')")
         check(blocked == "blocked", "the page cannot connect to another site")

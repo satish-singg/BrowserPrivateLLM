@@ -34,9 +34,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().__init__(*a, directory=ROOT, **k)
 
     def allowed(self):
-        p = self.path.split("?", 1)[0]
-        return p in ("/", "/app", "/app/") or (p.startswith("/app/") and ".." not in p) or \
-            (p.startswith("/build/") and p.endswith(".wasm") and p.count("/") == 2)
+        # decided on the file the request resolves to (after URL decoding and normalisation), not on the
+        # text of the URL: a file inside app/, or a .wasm file directly in build/
+        p = self.path.split("?", 1)[0].split("#", 1)[0]
+        if p in ("/", "/app", "/app/"):
+            return True
+        real = os.path.realpath(self.translate_path(self.path))
+        app, build = os.path.realpath(os.path.join(ROOT, "app")), os.path.realpath(os.path.join(ROOT, "build"))
+        return (real.startswith(app + os.sep) and os.path.isfile(real)) or \
+            (os.path.dirname(real) == build and real.endswith(".wasm") and os.path.isfile(real))
 
     def do_GET(self):
         if self.path in ("/", "/app"):

@@ -71,6 +71,7 @@ export class Engine {
       if (rc === 0) break;
       if (rc !== NEED_MORE) throw new EngineError(`GGUF: ${this.str(x.bpl_gguf_error(g))}`);
       const need = Number(this.dv.getBigUint64(needp, true));
+      if (need > 256 * 2 ** 20) throw new EngineError(`the GGUF header claims ${(need / 2 ** 20).toFixed(0)} MiB of metadata (at most 256 MiB is read)`);
       const more = await read(have, need - have);
       const nh = this.alloc(need, 8);
       this.u8.copyWithin(nh, hdr, hdr + have);
@@ -139,7 +140,7 @@ export class Engine {
       if (x.bpl_gguf_str_array_bytes(g, k, nP, bP)) throw new EngineError(`GGUF has no ${key}`);
       const n = Number(this.dv.getBigUint64(nP, true)), b = Number(this.dv.getBigUint64(bP, true));
       const text = this.alloc(b + 1, 8), off = this.alloc(4 * (n + 1), 4);
-      if (x.bpl_gguf_str_array(g, k, text, off)) throw new EngineError(`cannot read ${key}`);
+      if (x.bpl_gguf_str_array(g, k, text, BigInt(b + 1), off, BigInt(n + 1))) throw new EngineError(`cannot read ${key}`);
       return { n, text, off };
     };
     const toks = strArr('tokenizer.ggml.tokens'), merges = strArr('tokenizer.ggml.merges');

@@ -327,6 +327,9 @@ static int is_pad_placeholder(const u8 *p, u32 n, u32 id) {
 }
 
 int bpl_tok_init(void *mem, size_t mem_bytes, const bpl_vocab_src *v, bpl_tok **out) {
+    if (!out) return BPL_E_RANGE;
+    *out = 0;                                           // stays NULL on every failure
+    if (!v) return BPL_E_RANGE;
     layout L;
     if (!plan(v, &L)) return BPL_E_VOCAB;
     if (!mem || ((uintptr_t) mem & 7) || mem_bytes < L.total) return BPL_E_SCRATCH;
@@ -578,8 +581,9 @@ size_t bpl_tok_max_ids(size_t len) { return (size_t) BPL_NFC_BYTE_RATIO * len + 
 int bpl_tok_encode(const bpl_tok *t, const uint8_t *text, size_t len, int parse_special,
                    int32_t *ids, size_t cap, size_t *n_ids, void *scratch, size_t scratch_bytes) {
     if (!t || t->magic != TOK_MAGIC) return BPL_E_STATE;
+    if (!n_ids) return BPL_E_RANGE;
     *n_ids = 0;
-    if (len > (1u << 28)) return BPL_E_RANGE;
+    if (len > (1u << 28) || (len && !text) || (cap && !ids) || !scratch) return BPL_E_RANGE;
     if (!utf8_valid(text, len)) return BPL_E_UTF8;
     size_t cpb = (size_t) 4 * (BPL_NFC_CP_PER_BYTE * len + 4);
     if (((uintptr_t) scratch & 7) || scratch_bytes < 2 * cpb) return BPL_E_SCRATCH;

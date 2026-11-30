@@ -100,7 +100,10 @@ async function download(post, id) {
         reader = res.body.getReader();
         for (;;) {
           if (stopFlag) throw new Stopped('download');
-          const { done, value } = await reader.read();
+          // a connection that stops delivering data is abandoned after 60 s and retried
+          let idle;
+          const stalled = new Promise((_, no) => { idle = setTimeout(() => { abort?.abort(); no(new Error('no data for 60 s')); }, 60000); });
+          const { done, value } = await Promise.race([reader.read(), stalled]).finally(() => clearTimeout(idle));
           if (done) break;
           if (value.length > m.size - have) throw new Error(`the server sent more than the ${m.size} bytes of the model`);
           h.write(value, { at: have });
@@ -149,7 +152,8 @@ async function load(post, msg) {
     if (marker !== m.sha256) throw new Error('the stored model is not verified; download it again');
     const h = await (await dir.getFileHandle(`${msg.id}.gguf`)).createSyncAccessHandle();
     close = () => h.close();
-    if (h.getSize() !== m.size) { close(); throw new Error(`the stored model is ${h.getSize()} bytes, expected ${m.size}; download it again`); }
+    const stored = h.getSize();
+    if (stored !== m.size) { close(); throw new Error(`the stored model is ${stored} bytes, expected ${m.size}; download it again`); }
     source = { size: m.size, async read(off, len) { const b = new Uint8Array(len); const n = h.read(b, { at: off }); return n === len ? b : b.subarray(0, n); } };
     label = m.name;
   } else if (msg.from === 'file' && msg.file instanceof Blob) {
@@ -265,6 +269,7 @@ self.onmessage = async (e) => {
   try {
     await run(post, msg);
   } catch (err) {
+    if (msg.type === 'generate') ctx = [];     // after a failed generation, nothing in the KV cache is reused
     post({ type: 'error', message: err.message || String(err), stopped: err instanceof Stopped });
   } finally { busy = false; post({ type: 'finished' }); }
 };

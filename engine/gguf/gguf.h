@@ -81,7 +81,9 @@ int bpl_gguf_get_str(const bpl_gguf *g, const char *key, const uint8_t **s, uint
 
 // String arrays (such as tokenizer.ggml.tokens) as concatenated bytes plus n + 1 offsets.
 int bpl_gguf_str_array_bytes(const bpl_gguf *g, const char *key, uint64_t *n, uint64_t *bytes);
-int bpl_gguf_str_array(const bpl_gguf *g, const char *key, uint8_t *text, uint32_t *off);
+// text receives the strings back to back (text_cap bytes available), off n + 1 offsets (off_cap entries
+// available); BPL_E_OUT_FULL, with nothing written, when either is too small (sizes: str_array_bytes).
+int bpl_gguf_str_array(const bpl_gguf *g, const char *key, uint8_t *text, uint64_t text_cap, uint32_t *off, uint64_t off_cap);
 // Integer arrays (such as tokenizer.ggml.token_type) as int32: any integer element type in range.
 int bpl_gguf_i32_array(const bpl_gguf *g, const char *key, int32_t *out, uint64_t cap, uint64_t *n);
 

@@ -190,6 +190,7 @@ int bpl_gguf_parse(bpl_gguf *g, const uint8_t *hdr, uint64_t hdr_len, uint64_t f
             e->arr_type = (u32) rd(c.p + c.pos, 4); e->arr_n = rd(c.p + c.pos + 4, 8); c.pos += 12;
             if (e->arr_type > BPL_GGUF_F64) FAIL("unknown array element type");
             if (e->arr_type == BPL_GGUF_ARRAY) FAIL("nested arrays are not supported");
+            if (e->arr_n > (1u << 24)) FAIL("an array has more than 16,777,216 elements");
             e->val = c.pos;
             if (e->arr_type == BPL_GGUF_STRING) {
                 for (u64 i = 0; i < e->arr_n; i++) {
@@ -220,6 +221,7 @@ int bpl_gguf_parse(bpl_gguf *g, const uint8_t *hdr, uint64_t hdr_len, uint64_t f
         if (g->kv[ak].type != BPL_GGUF_U32) FAIL("general.alignment is not a UINT32");
         u32 a = (u32) rd(hdr + g->kv[ak].val, 4);
         if (a == 0 || (a & (a - 1))) FAIL("general.alignment is not a power of two");
+        if (a > (1u << 20)) FAIL("general.alignment is above 1 MiB");
         g->alignment = a;
     }
 
@@ -336,11 +338,13 @@ int bpl_gguf_str_array_bytes(const bpl_gguf *g, const char *key, uint64_t *n, ui
     return BPL_OK;
 }
 
-int bpl_gguf_str_array(const bpl_gguf *g, const char *key, uint8_t *text, uint32_t *off) {
+int bpl_gguf_str_array(const bpl_gguf *g, const char *key, uint8_t *text, uint64_t text_cap, uint32_t *off, uint64_t off_cap) {
     u64 n, bytes;
     int r = bpl_gguf_str_array_bytes(g, key, &n, &bytes);
     if (r) return r;
     if (bytes > 0xFFFFFFFFull) return BPL_E_GGUF;
+    if ((bytes && !text) || !off) return BPL_E_RANGE;
+    if (bytes > text_cap || n + 1 > off_cap) return BPL_E_OUT_FULL;      // nothing is written
     const bpl_gguf_kv *e = &g->kv[bpl_gguf_find_kv(g, key)];
     u64 pos = e->val; u32 o = 0;
     for (u64 i = 0; i < n; i++) {

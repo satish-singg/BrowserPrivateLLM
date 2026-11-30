@@ -1,5 +1,7 @@
 # Architecture
 
+This is the design the engine is built towards. **Status:** the app today runs the whole model in the coordinator worker on one thread (a single-threaded SIMD128 or scalar engine build, [app.md](app.md)). The worker pool, its shared-memory kernel builds, the job control block and the barrier described below exist and are tested in the kernel package (`05_test_node.sh`), but compute workers do not run the model yet; that is the next step of phase 5 ([roadmap.md](roadmap.md)). Until then the kernel registry and arena are module-wide state used by one thread.
+
 One small WebAssembly module is instantiated once per worker over a single shared memory. The page never computes: a coordinator worker runs the model, compute workers split each job, and the page draws the chat.
 
 ```text

@@ -304,7 +304,9 @@ worker.onmessage = (e) => {
     case 'token': if (isTurn) { turn.div.querySelector('.stats').textContent = ''; turn.text += m.text; drawAssistant(); } break;
     case 'done':
       if (!isTurn) break;
-      if (m.stats.stopped && !turn.text) { withdraw(); break; }     // stopped before any answer: as if never sent
+      // stopped before any answer (also while still thinking): as if never sent, so no half-finished
+      // reasoning goes into the conversation
+      if (m.stats.stopped && !splitThinking(turn.text).answer.trim()) { withdraw(); break; }
       finishTurn(m.stats);
       break;
     case 'error':
@@ -321,6 +323,18 @@ worker.onmessage = (e) => {
   } else if (mine && m.type === 'error') pending.failed = true;
   refresh();
 };
+
+// The worker itself failed (a script that did not load, or an error outside any request): say so, and
+// leave nothing waiting.
+function workerFailed(what) {
+  setError(`The engine stopped: ${what}. Reload the page to start it again.`);
+  $('engineInfo').textContent = 'Engine: not running';
+  if (turn) withdraw();
+  pending = null; loaded = null;
+  refresh();
+}
+worker.onerror = (e) => { e.preventDefault(); workerFailed(e.message || 'the worker script failed'); };
+worker.onmessageerror = () => workerFailed('a message from the worker could not be read');
 
 // ---- wiring
 $('send').onclick = send;

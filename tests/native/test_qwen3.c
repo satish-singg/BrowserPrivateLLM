@@ -369,6 +369,35 @@ static int run_robust(const char *path) {
     EXPECT(!bpl_qwen3_ready(m) && bpl_qwen3_n_weights(m) == 0 && bpl_qwen3_hp(m) == NULL && bpl_qwen3_eval(m, &tok, 1, 0, lg, 0) == BPL_E_STATE &&
            bpl_qwen3_ingest(m, 0, 1) == BPL_E_STATE, "a destroyed handle fails safely in every call");
     EXPECT(!bpl_qwen3_ready((const bpl_qwen3 *) (mem + 8)) && bpl_qwen3_n_weights((const bpl_qwen3 *) (mem + 64)) == 0, "a pointer that is not a model fails safely");
+    // the sub-layer functions refuse buffers inside the model's memory and out-of-range positions
+    bpl_qwen3_create(mem, bytes, &g, &o, &m, &why);
+    stage = bpl_qwen3_stage(m, &sb);
+    for (uint32_t i = 0; i < bpl_qwen3_n_weights(m); i++) {
+        uint64_t off, nbytes; const char *name;
+        bpl_qwen3_weight(m, i, &off, &nbytes, &name);
+        memcpy(stage, b + off, nbytes);
+        bpl_qwen3_ingest(m, i, (uint32_t) nbytes);
+    }
+    const uint32_t D = bpl_qwen3_hp(m)->n_embd;
+    float *xbuf = calloc((size_t) 8 * D, 4), *obuf = calloc((size_t) 8 * D, 4);
+    EXPECT(bpl_qwen3_ready(m) && bpl_qwen3_attention(m, 0, xbuf, 1, 0, NULL, obuf) == BPL_OK, "the sub-layer functions work on ordinary buffers");
+    EXPECT(bpl_qwen3_attention(m, 0, xbuf, 1, 0xFFFFFFFFu, NULL, obuf) == BPL_E_RANGE, "a position near 2^32 is refused (no wraparound)");
+    EXPECT(bpl_qwen3_attention(m, 0, xbuf, 0, 0, NULL, obuf) == BPL_E_RANGE && bpl_qwen3_ffn(m, 0, xbuf, 9, NULL, obuf) == BPL_E_RANGE,
+           "zero rows and more rows than n_batch are refused");
+    EXPECT(bpl_qwen3_ffn(m, 0, xbuf, 1, NULL, (float *) (mem + 4096)) == BPL_E_BOUNDS &&
+           bpl_qwen3_final_norm(m, xbuf, 1, (float *) (mem + bytes - 64)) == BPL_E_BOUNDS &&
+           bpl_qwen3_embed(m, NULL, 1, obuf) == BPL_E_BOUNDS && bpl_qwen3_lm_head(m, xbuf, 1, NULL) == BPL_E_BOUNDS,
+           "an output inside the model's memory, or a NULL buffer, is refused");
+    free(xbuf); free(obuf);
+    bpl_qwen3_destroy(m);
+
+    // tensor registry slots are reclaimed: many more create/destroy cycles than the registry has slots
+    int cycles_ok = 1;
+    for (int k = 0; k < 120 && cycles_ok; k++) {
+        cycles_ok = bpl_qwen3_create(mem, bytes, &g, &o, &m, &why) == BPL_OK;
+        if (cycles_ok) bpl_qwen3_destroy(m);
+    }
+    EXPECT(cycles_ok, "120 model create/destroy cycles succeed: registry slots are reclaimed");
     printf("runtime robustness: %s\n", fails ? "FAILED" : "all checks passed");
     return fails ? 1 : 0;
 }
