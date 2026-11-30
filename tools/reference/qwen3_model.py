@@ -79,6 +79,10 @@ class Qwen3:
 
     def attention(self, i, x, emulate, policy):
         """Attention sub-layer of layer i on residual x (n, D); returns its contribution to the residual."""
+        return self.mm(self.attention_core(i, x, emulate, policy), f"blk.{i}.attn_output.weight", emulate, policy)
+
+    def attention_core(self, i, x, emulate, policy):
+        """Attention of layer i up to the output projection: the (n, heads x head size) input of attn_output."""
         n, p = len(x), f"blk.{i}."
         pos = np.arange(n, dtype=np.float64)
         h = self.norm(x, self.w(p + "attn_norm.weight"), emulate)
@@ -94,14 +98,18 @@ class Qwen3:
             s = q[:, hh] @ k[:, hh // g].T / np.sqrt(self.HD) + mask
             s = np.exp(s - s.max(axis=1, keepdims=True))
             att[:, hh] = (s / s.sum(axis=1, keepdims=True)) @ v[:, hh // g]
-        return self.mm(att.reshape(n, self.NH * self.HD), p + "attn_output.weight", emulate, policy)
+        return att.reshape(n, self.NH * self.HD)
 
     def ffn(self, i, x, emulate, policy):
         """SwiGLU sub-layer of layer i on residual x; returns its contribution to the residual."""
+        return self.mm(self.ffn_core(i, x, emulate, policy), f"blk.{i}.ffn_down.weight", emulate, policy)
+
+    def ffn_core(self, i, x, emulate, policy):
+        """FFN of layer i up to ffn_down: silu(gate) * up, the (n, n_ff) input of ffn_down."""
         p = f"blk.{i}."
         h = self.norm(x, self.w(p + "ffn_norm.weight"), emulate)
         gt, up = self.mm(h, p + "ffn_gate.weight", emulate, policy), self.mm(h, p + "ffn_up.weight", emulate, policy)
-        return self.mm(gt / (1 + np.exp(-gt)) * up, p + "ffn_down.weight", emulate, policy)
+        return gt / (1 + np.exp(-gt)) * up
 
     def final_norm(self, x, emulate=False):
         return self.norm(x, self.w("output_norm.weight"), emulate)

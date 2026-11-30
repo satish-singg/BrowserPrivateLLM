@@ -26,14 +26,16 @@
 // backend's from_float for Q8_0, then Q8_1, then (if K % 256 == 0) Q8_K, each as ggml's raw blocks.
 //
 // layers: prefill each prompt once (all positions, f32 KV cache) and write DIR/<name>.layers.bin with
-// the f32 tensors llama.cpp computed. For every layer i: attn_out-<i> (the attention output projection,
-// the mul_mat node whose weight is blk.<i>.attn_output.weight), ffn_inp-<i> (residual after attention),
-// ffn_out-<i> (the FFN output) and l_out-<i> (residual after the FFN); then result_norm. Each sub-layer's
-// own output is recorded so that it can be compared directly: recovering it as a difference of two
-// residuals would lose its low bits wherever the residual holds large values. (The layer-0 input is the
-// token embedding row, an exact dequantisation.) Format: "BPLL" u32 version=2, u32 n_tokens, n_embd,
-// n_layer, i32 tokens[n_tokens], then (1 + 4 * n_layer) tensors of n_tokens x n_embd f32 (token-major),
-// in the order above.
+// the f32 tensors llama.cpp computed. For every layer i: kqv_out-<i> (attention output before the output
+// projection, n_q = heads x head size wide), attn_out-<i> (the output projection, the mul_mat node whose
+// weight is blk.<i>.attn_output.weight), ffn_inp-<i> (residual after attention), ffn_swiglu-<i>
+// (silu(gate) * up, n_ff wide), ffn_out-<i> (the FFN output) and l_out-<i> (residual after the FFN);
+// then result_norm. Each sub-layer's own output is recorded so that it can be compared directly:
+// recovering it as a difference of two residuals would lose its low bits wherever the residual holds
+// large values. The inputs of the two projections let each projection be checked on llama.cpp's own
+// input. (The layer-0 input is the token embedding row, an exact dequantisation.) Format: "BPLL"
+// u32 version=3, u32 n_tokens, n_embd, n_layer, n_q, n_ff, i32 tokens[n_tokens], then per layer the six
+// tensors above in that order, then result_norm; each tensor is n_tokens rows (token-major) of f32.
 //
 // quantize: llama_model_quantize with the named file type (used to make the tiny k-quant test model).
 //
@@ -272,7 +274,7 @@ int main(int argc, char ** argv) {
         for (auto & l : lines) {
             auto prompt = tokenize(vocab, l);
             if (prompt.empty()) die("prompt " + l.name + " has no tokens");
-            struct Cap { std::map<std::string, std::vector<float>> t; int n_tok, n_embd; } cap{{}, (int) prompt.size(), n_embd};
+            struct Cap { std::map<std::string, std::vector<float>> t; int n_tok, n_embd, n_q = 0, n_ff = 0; } cap{{}, (int) prompt.size(), n_embd};
             llama_context_params cp = llama_context_default_params();
             cp.n_ctx = (uint32_t) (prompt.size() + 16);
             cp.n_batch = cp.n_ubatch = (uint32_t) prompt.size();
@@ -284,7 +286,8 @@ int main(int argc, char ** argv) {
             cp.cb_eval = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
                 const char * name = ggml_get_name(t);
                 std::string key;
-                if (!strcmp(name, "result_norm") || !strncmp(name, "ffn_inp-", 8) || !strncmp(name, "ffn_out-", 8) || !strncmp(name, "l_out-", 6)) {
+                if (!strcmp(name, "result_norm") || !strncmp(name, "ffn_inp-", 8) || !strncmp(name, "ffn_out-", 8) || !strncmp(name, "l_out-", 6) ||
+                    !strncmp(name, "kqv_out-", 8) || !strncmp(name, "ffn_swiglu-", 11)) {
                     key = name;
                 } else if (t->op == GGML_OP_MUL_MAT && t->src[0]) {
                     int il = -1, used = 0;
@@ -294,10 +297,13 @@ int main(int argc, char ** argv) {
                 if (ask) return !key.empty();
                 if (key.empty()) return true;
                 auto * c = (Cap *) ud;
-                if (t->type != GGML_TYPE_F32 || t->ne[0] != c->n_embd || t->ne[1] != c->n_tok || !ggml_is_contiguous(t))
+                int * wide = !key.compare(0, 8, "kqv_out-") ? &c->n_q : !key.compare(0, 11, "ffn_swiglu-") ? &c->n_ff : nullptr;
+                if (wide && *wide == 0) *wide = (int) t->ne[0];
+                const int width = wide ? *wide : c->n_embd;
+                if (t->type != GGML_TYPE_F32 || t->ne[0] != width || t->ne[1] != c->n_tok || t->ne[2] != 1 || t->ne[3] != 1 || !ggml_is_contiguous(t))
                     die("unexpected shape, type or layout for " + key);
                 if (c->t.count(key)) die("llama.cpp produced " + key + " twice");
-                std::vector<float> v((size_t) c->n_embd * c->n_tok);
+                std::vector<float> v((size_t) width * c->n_tok);
                 ggml_backend_tensor_get(t, v.data(), 0, v.size() * 4);
                 c->t[key] = std::move(v);
                 return true;
@@ -312,13 +318,13 @@ int main(int argc, char ** argv) {
             llama_free(ctx);
             std::vector<std::string> order;
             for (int i = 0; i < n_layer; i++)
-                for (const char * k : {"attn_out-", "ffn_inp-", "ffn_out-", "l_out-"}) order.push_back(k + std::to_string(i));
+                for (const char * k : {"kqv_out-", "attn_out-", "ffn_inp-", "ffn_swiglu-", "ffn_out-", "l_out-"}) order.push_back(k + std::to_string(i));
             order.push_back("result_norm");
             const std::string what = l.name + ".layers.bin";
             FILE * f = fopen((dir + "/" + what).c_str(), "wb");
             if (!f) die("cannot write in " + dir);
-            uint32_t hdr[4] = {2, (uint32_t) prompt.size(), (uint32_t) n_embd, (uint32_t) n_layer};
-            put(f, "BPLL", 4, what); put(f, hdr, 16, what); put(f, prompt.data(), 4 * prompt.size(), what);
+            uint32_t hdr[6] = {3, (uint32_t) prompt.size(), (uint32_t) n_embd, (uint32_t) n_layer, (uint32_t) cap.n_q, (uint32_t) cap.n_ff};
+            put(f, "BPLL", 4, what); put(f, hdr, 24, what); put(f, prompt.data(), 4 * prompt.size(), what);
             for (auto & nm : order) {
                 auto it = cap.t.find(nm);
                 if (it == cap.t.end()) die("llama.cpp did not produce tensor " + nm);

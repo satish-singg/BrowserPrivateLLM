@@ -40,10 +40,11 @@ reference/<model id>/
   deq/<prompt>_q8emu.npy  the same with llama.cpp's activation quantisation emulated before every matmul
   deq/<prompt>.json     both passes against llama.cpp (reported): relative L2, KL, cosine, max difference
                         over std, greedy agreement, top-5 overlap, worst row and its token
-  layers/<prompt>.layers.bin  llama.cpp's output of every attention and FFN sub-layer, the residual stream
-                        after each, and the final norm, for the prompt positions ("BPLL" format version 2,
-                        see bpl_reference.cpp)
-  layers/<prompt>.json  the layer-local comparison per sub-layer, with and without activation quantisation
+  layers/<prompt>.layers.bin  llama.cpp's output of every attention and FFN sub-layer, the inputs of their
+                        last matmuls, the residual stream after each, and the final norm, for the prompt
+                        positions ("BPLL" format version 3, see bpl_reference.cpp)
+  layers/<prompt>.json  the layer-local comparison per sub-layer and stage, with and without activation
+                        quantisation, and the quantisation flips behind each sub-layer's worst row
   steps/<step>.json     step manifests (inputs, scripts, outputs and their hashes)
   summary.json          model SHA-256, llama.cpp commit, bpl_reference SHA-256, the CPU backend's Q8_0
                         activation quantiser policy, machine and ggml CPU features, package versions,
@@ -59,7 +60,7 @@ reference/tokenizer/<tokenizer id>/
 
 The **quantiser policy** in `summary.json` (`ggml_ref`, `x86` or `arm`, see [kernels.md](kernels.md)) is found by comparing the CPU backend's Q8_0 activation quantiser with all three policies on 131,072 values including exact ties. Engine parity runs quantise activations with that policy, so the integer inputs to every matmul match llama.cpp's exactly.
 
-`bpl_reference actquant` runs the CPU backend's Q8_0, Q8_1 and Q8_K activation quantisers on given rows (`tests/reference/test_act_emulation.py` uses it), `bpl_reference layers` records every sub-layer's output and the residual stream after it, and `bpl_reference quantize` calls llama.cpp's quantiser (used for the tiny k-quant model). `bpl_reference kernels --in cases.bin --out results.bin` runs the pinned ggml Q8_0 code directly, without a model: both of ggml's activation quantisers and the CPU backend's `vec_dot` on given weights and activations. `tests/node/test_ggml_parity.mjs` uses it.
+`bpl_reference actquant` runs the CPU backend's Q8_0, Q8_1 and Q8_K activation quantisers on given rows (`tests/reference/test_act_emulation.py` uses it), `bpl_reference layers` records every sub-layer's output, the input of its last matmul and the residual stream after it, and `bpl_reference quantize` calls llama.cpp's quantiser (used for the tiny k-quant model). `bpl_reference kernels --in cases.bin --out results.bin` runs the pinned ggml Q8_0 code directly, without a model: both of ggml's activation quantisers and the CPU backend's `vec_dot` on given weights and activations. `tests/node/test_ggml_parity.mjs` uses it.
 
 ### BPLR format (`*.bin`)
 

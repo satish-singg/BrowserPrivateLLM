@@ -208,7 +208,10 @@ def main():
                     if os.path.exists(lj):
                         rep = json.load(open(lj))
                         em, un = rep["emulated"], rep["unquantised"]
-                        print(f"    {n}: layer-local max {em['max']:.2e} (median {em['median']:.1e}, worst {em['worst_sublayer']} row {em['worst_row']}) "
+                        fl = em["worst_row_flips"]
+                        fls = "no activation quantisation" if fl is None else f"{fl['codes']} code / {fl['scales']} scale flips"
+                        print(f"    {n}: layer-local max {em['max']:.2e} (median {em['median']:.1e}, worst {em['worst_sublayer']} row {em['worst_row']}: {fls}) "
+                              f"| stages max {em['stage_max']:.2e} ({em['worst_stage']}) "
                               f"| without activation quantisation max {un['max']:.2e} ({un['worst_sublayer']})")
             step(sdir, f"layer_local_{n}", {**minp, "layers": sha_file(lb), "llama_output": sha_file(bin_n), "policy": policy},
                  [script("qwen3_layers.py"), script("qwen3_model.py"), script("ggml_emul.py"), script("refbin.py")], [lj], layer_local)

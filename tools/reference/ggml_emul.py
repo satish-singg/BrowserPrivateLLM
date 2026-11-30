@@ -73,6 +73,22 @@ VEC_DOT_TYPE = {
 MIN_OFFSET = {"Q4_1": (20, 2), "Q5_1": (24, 2)}   # block bytes, offset of the fp16 min m
 
 
+def act_codes(h, tensor, policy):
+    """How ggml's CPU backend quantises the activations for this weight: (integer codes (n, nb, B),
+    fp16 block scales as used in the dot product (n, nb, 1), or None for Q8_K, whose scales are float32
+    and so carry no rounding boundary), or None when the activations are not quantised to integers (F32,
+    BF16). Used to count where two activation rows quantise differently."""
+    vt = VEC_DOT_TYPE.get(tensor.tensor_type.name)
+    if vt is None:
+        raise SystemExit(f"no ggml vec_dot_type emulation for weight type {tensor.tensor_type.name} ({tensor.name})")
+    if vt in ("F32", "BF16"):
+        return None
+    if vt == "Q8_K":
+        return q8_k_blocks(h)[0], None
+    q, d = q8_0_blocks(h, policy)
+    return q, fp16r(d)
+
+
 def emul_matmul(h, tensor, W, policy):
     """h: (n, K) activations; tensor: gguf ReaderTensor of the weight; W: (rows, K) dequantised float64."""
     tname = tensor.tensor_type.name
