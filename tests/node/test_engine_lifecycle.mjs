@@ -58,6 +58,24 @@ const hp = await engine.loadModel(sourceOf(data), OPTS);
 const logits = engine.eval([1, 2, 3], 0, false);
 check(engine.model !== 0 && hp.nLayer > 0 && logits.length === hp.nVocab && logits.every(Number.isFinite),
       'then the same engine loads the model (no leaked tensor registrations) and evaluates it');
+// encoding in chunks (cut after a line break followed by other than whitespace) gives the ids of the
+// whole text: random text of words, digits, spaces, punctuation, line breaks and non-Latin letters
+{
+  engine.initTokenizer();
+  let seed = 7; const rnd = (n) => { seed = (seed * 1103515245 + 12345) >>> 0; return seed % n; };
+  const bits = ['the', ' cat', '  ', '\n', '\n\n', ' \n', '123', '4', '!', '?\n', 'é', 'नमस्ते', ' x', '\t', "'s", 'ab12cd', '<|im_start|>'];
+  let ok = true;
+  for (let t = 0; t < 20 && ok; t++) {
+    let text = '';
+    for (let i = 0; i < 400; i++) text += bits[rnd(bits.length)];
+    const whole = engine.encode(text, true, 1 << 30);
+    for (const chunk of [7, 64, 300]) {
+      const parts = engine.encode(text, true, chunk);
+      if (parts.length !== whole.length || parts.some((v, i) => v !== whole[i])) { ok = false; console.log(`  differs with chunks of ${chunk} bytes`); break; }
+    }
+  }
+  check(ok, 'encoding in chunks gives exactly the ids of encoding the whole text (20 random texts, chunks of 7, 64 and 300 bytes)');
+}
 let again = null;
 try { await engine.loadModel(sourceOf(data), OPTS); } catch (e) { again = e; }
 check(again && /already holds a model/.test(again.message) && engine.model !== 0, 'a second model on the same engine is refused, and the first stays');

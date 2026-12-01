@@ -68,12 +68,17 @@ int bpl_tok_token_bytes(const bpl_tok *t, int32_t id, const uint8_t **bytes, siz
 // The id of an added token (CONTROL or USER_DEFINED) with exactly this text, or -1.
 int32_t bpl_tok_find_added(const bpl_tok *t, const uint8_t *text, size_t n);
 
-// Scratch memory and output capacity that always suffice for encoding len bytes of text.
+// The longest text one encode or NFC call takes: 16 MiB, so every size below fits a 32-bit size_t.
+#define BPL_TOK_MAX_LEN (16u << 20)
+
+// Scratch memory and output capacity that always suffice for encoding len bytes of text (0 when len is
+// above BPL_TOK_MAX_LEN).
 size_t bpl_tok_scratch_bytes(size_t len);
 size_t bpl_tok_max_ids(size_t len);
 
-// Encode UTF-8 text. Returns BPL_OK with *n_ids set, BPL_E_UTF8 for invalid UTF-8, BPL_E_SCRATCH if the
-// scratch (8-byte aligned) is too small, BPL_E_OUT_FULL if more than cap ids would be written.
+// Encode UTF-8 text. Returns BPL_OK with *n_ids set, BPL_E_RANGE for text above BPL_TOK_MAX_LEN, BPL_E_UTF8
+// for invalid UTF-8, BPL_E_SCRATCH if the scratch (8-byte aligned) is smaller than bpl_tok_scratch_bytes,
+// BPL_E_OUT_FULL if more than cap ids would be written.
 int bpl_tok_encode(const bpl_tok *t, const uint8_t *text, size_t len, int parse_special,
                    int32_t *ids, size_t cap, size_t *n_ids, void *scratch, size_t scratch_bytes);
 

@@ -21,7 +21,14 @@ so the page and its worker can fetch only from this server and from Hugging Face
 
 ## The public site
 
-The same app is published at https://quantum-rishi.in on Cloudflare Pages (project `quantum-rishi`) by `.github/workflows/deploy.yml` after the tests pass on `main`, using the repository secrets `CLOUDFLARE_API_TOKEN` (permission Account / Cloudflare Pages / Edit) and `CLOUDFLARE_ACCOUNT_ID`. `scripts/11_build_site.sh` assembles the site in `build/site/`:
+The same app is published on Cloudflare Pages (project `quantum-rishi`) by `.github/workflows/deploy.yml`, in one deployment holding two sites:
+
+| Address | Branch | Purpose |
+|---|---|---|
+| https://quantum-rishi.in/ | `main` | The released app |
+| https://quantum-rishi.in/devustad/ | `devustad` | New work, tried online before it is merged into `main`; not indexed by search engines, "(dev)" in its title |
+
+The deployment runs after the tests pass on `main`, and as the last job of the tests on a push to `devustad` (once every other job has passed); each site is built from its branch's latest commit whose tests passed, so a push to one branch never puts an untested commit of the other online. Both are the same origin, so they share the browser's stored models and the default-model choice. The workflow uses the repository secrets `CLOUDFLARE_API_TOKEN` (permission Account / Cloudflare Pages / Edit) and `CLOUDFLARE_ACCOUNT_ID`. `scripts/11_build_site.sh` assembles the site in `build/site/`:
 
 | File | Purpose |
 |---|---|
@@ -29,8 +36,9 @@ The same app is published at https://quantum-rishi.in on Cloudflare Pages (proje
 | | Every page, script, style and engine file is revalidated on each visit (`Cache-Control: no-cache`; an unchanged file costs a 304), and the page asks for its style and main script with the build's commit as `?v=`, so an update never mixes new and old files |
 | `_redirects` | Old `/app/` addresses go to `/` |
 | `index.html`, the modules, `style.css`, `og.png` | The app (`app/` of the repository) at the root of the site |
-| `build/engine_*.wasm` | The two engine builds, which the app loads from `../build/` (that is, `/build/`) |
+| `build/engine_*.wasm` | The engine builds, next to the app: the site's worker asks for `./build/` (in the repository it is `../build/` from `app/`), so the app also works under a path |
 | `manifest.json` | SHA-256 and size of every file, and the source commit |
+| `devustad/` | The development site: the same files built from `devustad` by `11_build_site.sh --path devustad` (no `_headers` or `_redirects` of its own; the main site's apply) |
 
 The local server sends the same headers (`tools/serve_app_headers.py`), so the app is tested under the same policy and isolation as the public site; the browser test checks that the three copies of the policy (local server, `_headers`, and the page's `<meta>` element, which keeps the policy on hosts that send no headers) agree. Link previews use the title, description and `og.png` (made from `tools/pages/og.html`). Devices that report 4 GB of memory or less start with the 4,096-token context.
 

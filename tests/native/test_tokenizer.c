@@ -128,6 +128,14 @@ static int run_fixture(const char *vocab, const char *fixture, const char *label
         if (bpl_tok_encode(t, bad, 3, 1, ids, 8, &k, sc, sizeof sc) != BPL_E_UTF8) { printf("  invalid UTF-8 not refused\n"); dec_fail++; }
         const uint8_t nfd[] = {'e', 0xCC, 0x81}; uint8_t o[16]; size_t on;
         if (bpl_tok_nfc(nfd, 3, o, &on, sc, sizeof sc) != BPL_OK || on != 2 || o[0] != 0xC3 || o[1] != 0xA9) { printf("  bpl_tok_nfc(e + U+0301) is not U+00E9\n"); dec_fail++; }
+        // size limits: every size fits 32 bits at the limit; above it sizes are 0 and calls refuse
+        size_t at = bpl_tok_scratch_bytes(BPL_TOK_MAX_LEN);
+        if (!at || at > 0xFFFFFFFFu || bpl_tok_scratch_bytes(BPL_TOK_MAX_LEN + 1) != 0 || bpl_tok_max_ids(BPL_TOK_MAX_LEN + 1) != 0 ||
+            bpl_tok_nfc_scratch_bytes(BPL_TOK_MAX_LEN + 1) != 0 || bpl_tok_encode(t, bad, BPL_TOK_MAX_LEN + 1, 1, ids, 8, &k, sc, sizeof sc) != BPL_E_RANGE ||
+            bpl_tok_nfc(bad, BPL_TOK_MAX_LEN + 1, o, &on, sc, sizeof sc) != BPL_E_RANGE ||
+            bpl_tok_encode(t, (const uint8_t *) "hello", 5, 1, ids, 8, &k, sc, bpl_tok_scratch_bytes(5) - 8) != BPL_E_SCRATCH) {
+            printf("  size limits or scratch check wrong (scratch at the limit %zu)\n", at); dec_fail++;
+        }
         if (bpl_tok_find_added(t, (const uint8_t *) "<|im_start|>", 12) < 0 && bpl_tok_find_added(t, (const uint8_t *) "<|endoftext|>", 13) < 0) { printf("  no added token found\n"); dec_fail++; }
     }
     printf("tokenizer fixture %s: %u / %u cases%s; encode %.1f MB/s (%zu bytes -> %zu ids)\n", label, pass, cases,

@@ -11,14 +11,20 @@
 #   .nojekyll                      serve the files as they are
 # The site is rebuilt from scratch every time, so it is always the current source (nothing to resume).
 #   bash scripts/11_build_site.sh               build it
+#   bash scripts/11_build_site.sh --path devustad
+#                                               build it to be served under /devustad/ (the development site:
+#                                               not indexed by search engines, "(dev)" in its title); deploy.yml
+#                                               places it inside the main site's build
 #   bash scripts/11_build_site.sh --serve 8090  build it and preview it at http://127.0.0.1:8090/ with a plain
 #                                               static server (it ignores _headers and _redirects)
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 bpl_log_start 11_build_site
-SERVE=""
+SERVE=""; SUBPATH=""
 while (($#)); do
   case "$1" in
     --serve) SERVE="$2"; shift 2 ;;
+    --path) SUBPATH="$2"; shift 2
+            [[ "$SUBPATH" =~ ^[a-z0-9-]+$ ]] || { echo "[11_build_site] --path takes one lowercase path segment, got '$SUBPATH'"; exit 1; } ;;
     *) echo "[11_build_site] unknown argument $1"; exit 1 ;;
   esac
 done
@@ -26,7 +32,11 @@ bash "$BPL_ROOT/scripts/03_build_engine.sh" | tail -1
 SITE="$BPL_BUILD/site"
 rm -rf "$SITE"
 mkdir -p "$SITE/build"
-cp -R "$BPL_ROOT/app/." "$SITE/"          # the app at the root; it finds its engine at ../build/, which is /build/ there
+cp -R "$BPL_ROOT/app/." "$SITE/"          # the app at the root of the site, its engines in build/ next to it
+# In the repository the engines are at ../build/ from app/; on the site they sit next to the app, so the
+# worker asks for ./build/ (which also works when the site is served under a path such as /devustad/)
+sed -i.bak -e 's#new URL(`\.\./build/engine_#new URL(`./build/engine_#' "$SITE/worker.mjs" && rm -f "$SITE/worker.mjs.bak"
+grep -q 'new URL(`./build/engine_' "$SITE/worker.mjs" || { echo "[11_build_site] FAILED: could not point the worker at ./build/"; exit 1; }
 cp "$BPL_BUILD/engine_scalar.wasm" "$BPL_BUILD/engine_simd.wasm" "$SITE/build/"
 cp "$BPL_ROOT/tools/pages/_headers" "$BPL_ROOT/tools/pages/_redirects" "$SITE/"
 touch "$SITE/.nojekyll"
@@ -35,6 +45,12 @@ COMMIT="$(git -C "$BPL_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 V="${COMMIT:0:12}"
 sed -i.bak -e "s#href=\"style.css\"#href=\"style.css?v=$V\"#" -e "s#src=\"main.mjs\"#src=\"main.mjs?v=$V\"#" "$SITE/index.html" && rm -f "$SITE/index.html.bak"
 grep -q "style.css?v=$V" "$SITE/index.html" && grep -q "main.mjs?v=$V" "$SITE/index.html" || { echo "[11_build_site] FAILED: could not version style.css and main.mjs in index.html"; exit 1; }
+if [[ -n "$SUBPATH" ]]; then
+  # the development site: kept out of search results, marked in the tab title
+  sed -i.bak -e 's#<head>#<head>\n  <meta name="robots" content="noindex, nofollow">#' -e 's#<title>\([^<]*\)</title>#<title>\1 (dev)</title>#' "$SITE/index.html" && rm -f "$SITE/index.html.bak"
+  grep -q 'name="robots" content="noindex' "$SITE/index.html" && grep -q '(dev)</title>' "$SITE/index.html" || { echo "[11_build_site] FAILED: could not mark the development site"; exit 1; }
+  rm -f "$SITE/_headers" "$SITE/_redirects"     # the main site's own apply to the whole domain
+fi
 python3 - "$SITE" "$COMMIT" <<'PY'
 import hashlib, json, os, sys
 site, commit = sys.argv[1], sys.argv[2]

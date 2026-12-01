@@ -220,9 +220,10 @@ static u32 nfc_cps(const u8 *p, size_t n, u32 *cps, u32 *tmp) {
     return o;
 }
 
-size_t bpl_tok_nfc_scratch_bytes(size_t n) { return 2 * 4 * (BPL_NFC_CP_PER_BYTE * n + 4); }
+size_t bpl_tok_nfc_scratch_bytes(size_t n) { return n > BPL_TOK_MAX_LEN ? 0 : 2 * 4 * (BPL_NFC_CP_PER_BYTE * n + 4); }
 
 int bpl_tok_nfc(const u8 *in, size_t n, u8 *out, size_t *out_n, void *scratch, size_t scratch_bytes) {
+    if (n > BPL_TOK_MAX_LEN || !out || !out_n || (n && !in)) return BPL_E_RANGE;
     if (!utf8_valid(in, n)) return BPL_E_UTF8;
     if (((uintptr_t) scratch & 7) || scratch_bytes < bpl_tok_nfc_scratch_bytes(n)) return BPL_E_SCRATCH;
     u32 *cps = (u32 *) scratch, *tmp = cps + BPL_NFC_CP_PER_BYTE * n + 4;
@@ -636,23 +637,26 @@ static void encode_segment(const bpl_tok *t, const u8 *p, size_t n, u32 *cps, u3
     }
 }
 
+// Sizes are computed in 64 bits for inputs of at most BPL_TOK_MAX_LEN bytes, so they fit a 32-bit size_t
+// too (about 2 GiB of scratch at the limit); 0 means the input is too long.
 size_t bpl_tok_scratch_bytes(size_t len) {
-    size_t cp = BPL_NFC_CP_PER_BYTE * len + 4;
-    size_t piece = (size_t) BPL_NFC_BYTE_RATIO * len + 4;
-    return 2 * 4 * cp + piece * 12 + piece * 3 * 8 + 64;
+    if (len > BPL_TOK_MAX_LEN) return 0;
+    u64 cp = (u64) BPL_NFC_CP_PER_BYTE * len + 4, piece = (u64) BPL_NFC_BYTE_RATIO * len + 4;
+    u64 total = 2 * 4 * cp + piece * 12 + piece * 3 * 8 + 64;
+    return total > (u64) (size_t) -1 ? 0 : (size_t) total;
 }
 
-size_t bpl_tok_max_ids(size_t len) { return (size_t) BPL_NFC_BYTE_RATIO * len + 1; }
+size_t bpl_tok_max_ids(size_t len) { return len > BPL_TOK_MAX_LEN ? 0 : (size_t) BPL_NFC_BYTE_RATIO * len + 1; }
 
 int bpl_tok_encode(const bpl_tok *t, const uint8_t *text, size_t len, int parse_special,
                    int32_t *ids, size_t cap, size_t *n_ids, void *scratch, size_t scratch_bytes) {
     if (!t || t->magic != TOK_MAGIC) return BPL_E_STATE;
     if (!n_ids) return BPL_E_RANGE;
     *n_ids = 0;
-    if (len > (1u << 28) || (len && !text) || (cap && !ids) || !scratch) return BPL_E_RANGE;
+    if (len > BPL_TOK_MAX_LEN || (len && !text) || (cap && !ids) || !scratch) return BPL_E_RANGE;
     if (!utf8_valid(text, len)) return BPL_E_UTF8;
-    size_t cpb = (size_t) 4 * (BPL_NFC_CP_PER_BYTE * len + 4);
-    if (((uintptr_t) scratch & 7) || scratch_bytes < 2 * cpb) return BPL_E_SCRATCH;
+    size_t cpb = (size_t) 4 * (BPL_NFC_CP_PER_BYTE * len + 4);        // at most 2^27 + 16 at the limit
+    if (((uintptr_t) scratch & 7) || scratch_bytes < bpl_tok_scratch_bytes(len)) return BPL_E_SCRATCH;
     sink s = {ids, cap, 0, (u8 *) scratch + 2 * cpb, scratch_bytes - 2 * cpb, 0};
     u32 *cps = (u32 *) scratch, *tmp = (u32 *) ((u8 *) scratch + cpb);
     size_t seg = 0;

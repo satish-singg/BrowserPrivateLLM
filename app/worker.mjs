@@ -114,8 +114,14 @@ async function download(post, id) {
           const { done, value } = await Promise.race([reader.read(), stalled]).finally(() => clearTimeout(idle));
           if (done) break;
           if (value.length > m.size - have) throw new Error(`the server sent more than the ${m.size} bytes of the model`);
-          h.write(value, { at: have });
-          have += value.length;
+          // the stored length only ever counts bytes the storage confirms it wrote
+          const wrote = h.write(value, { at: have });
+          if (wrote !== value.length) {
+            const e = new Error(`the browser's storage wrote ${wrote} of ${value.length} bytes (is the disk full?)`);
+            e.permanent = true;
+            throw e;
+          }
+          have += wrote;
           post({ type: 'progress', phase: 'download', done: have, total: m.size });
         }
         h.flush();
@@ -124,6 +130,7 @@ async function download(post, id) {
         h.flush();
         if (stopFlag) throw new Stopped('download');
         if (e.permanent) throw e;
+        if (e.name === 'QuotaExceededError') throw new Error("the browser's storage for this site is full; delete a stored model or free disk space, then resume");
         if (/more than the/.test(e.message)) { h.truncate(0); throw new Error(`${e.message}; the partial file was removed`); }
         await pause(Math.min(30000, 1000 * 2 ** attempt));
         if (stopFlag) throw new Stopped('download');

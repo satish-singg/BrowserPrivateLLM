@@ -11,7 +11,7 @@
   Referrer-Policy: no-referrer
   Permissions-Policy: camera=(), microphone=(), geolocation=()
 
-/build/*.wasm
+/*.wasm
   Cache-Control: no-cache
 
 # The page, its scripts and its styles are checked for a new version on every visit (a quick 304 when

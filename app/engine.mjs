@@ -8,6 +8,7 @@
 // file is never held whole in JavaScript.
 
 const NEED_MORE = -22;
+const ENCODE_CHUNK = 64 << 10;    // bytes of text per tokenizer call (its scratch is about 124 bytes per byte)
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 export class EngineError extends Error {}
@@ -70,7 +71,7 @@ export class Engine {
       return await this.loadModelSteps(source, opts, onProgress);
     } catch (e) {
       if (this.pending) this.x.bpl_dense_destroy(this.pending);
-      this.pending = 0; this.model = 0; this.gguf = 0; this.hp = null;
+      this.pending = 0; this.model = 0; this.gguf = 0; this.hp = null; this.tok = 0;
       this.release(mark);
       throw e;
     } finally { this.loading = false; }
@@ -105,6 +106,9 @@ export class Engine {
       hdr = nh; have = need;
     }
     this.gguf = g;
+    // the tokenizer first, so its memory counts in the admission check below (a model whose tokenizer the
+    // engine cannot build is refused here, before its weights are read)
+    this.initTokenizer();
     const ctxp = this.alloc(4, 4);
     // the trained context (<architecture>.context_length) caps the context asked for
     for (const arch of ['qwen3', 'llama'])
@@ -115,8 +119,11 @@ export class Engine {
     let rc = x.bpl_dense_plan(g, o, bytesp, whyp);
     if (rc) throw new EngineError(`model: ${this.str(this.dv.getUint32(whyp, true))}`);
     const bytes = this.u64at(bytesp, 'the model\'s memory plan');
-    // admission: the whole model (weights, KV cache, work space) must fit the budget before any is reserved
-    const needAll = Math.ceil(this.top / 64) * 64 + bytes;
+    // admission: everything must fit the budget before the model's memory is reserved: what is held already
+    // (header, tokenizer), the model (weights, KV cache, work space), and what each request takes for a while
+    // (the logits of one row, and the tokenizer's scratch for one chunk of text, see encode)
+    const perRequest = 4 * this.nTokens + Number(this.x.bpl_tok_scratch_bytes(ENCODE_CHUNK)) + 4 * this.x.bpl_tok_max_ids(ENCODE_CHUNK) + (1 << 20);
+    const needAll = Math.ceil(this.top / 64) * 64 + bytes + perRequest;
     if (opts.maxBytes && needAll > opts.maxBytes)
       throw new EngineError(`this model with a context of ${opts.nCtx} tokens needs about ${(needAll / 2 ** 20).toFixed(0)} MiB of memory, ` +
         `more than this device can safely give a browser tab (about ${(opts.maxBytes / 2 ** 20).toFixed(0)} MiB). Choose a shorter context or a smaller model.`);
@@ -171,6 +178,7 @@ export class Engine {
 
   // ---- tokenizer, from the GGUF vocabulary
   initTokenizer() {
+    if (this.tok) return;                       // built once per model (loadModel builds it)
     const x = this.x, g = this.gguf, nP = this.alloc(8, 8), bP = this.alloc(8, 8);
     const strArr = (key) => {
       const k = this.cstr(key);
@@ -191,6 +199,7 @@ export class Engine {
     const rc = x.bpl_tok_init(tm, tb, src, tp);
     if (rc) throw new EngineError(`tokenizer init failed (status ${rc})`);
     this.tok = this.dv.getUint32(tp, true);
+    this.nTokens = toks.n;
     // the pre-tokenizer named by the file (tokenizer.ggml.pre): qwen2 (Qwen3) or smollm (SmolLM2)
     const model = this.ggufStr('tokenizer.ggml.model'), pre = this.ggufStr('tokenizer.ggml.pre');
     const PRE = { qwen2: 0, smollm: 1 };
@@ -226,17 +235,40 @@ export class Engine {
     return ids;
   }
 
-  encode(text, parseSpecial = true) {
+  // Encode text in chunks of at most ENCODE_CHUNK bytes (so the tokenizer's scratch stays small however long
+  // the text, such as attached files), cut only where no pre-tokenizer piece, normalisation or added token
+  // can join across: after a line break that is followed by a character other than whitespace. A text with
+  // no such place within a chunk is encoded in one piece. The ids are those of encoding the whole text.
+  encode(text, parseSpecial = true, chunk = ENCODE_CHUNK) {
+    const b = enc.encode(text), ids = [];
+    const isWs = (c) => c === 0x20 || (c >= 0x09 && c <= 0x0d);
+    for (let s = 0; s < b.length;) {
+      let e = b.length;
+      if (e - s > chunk) {
+        e = 0;
+        for (let k = s + chunk; k > s; k--) if (b[k - 1] === 0x0a && !isWs(b[k])) { e = k; break; }
+        if (!e) for (let k = s + chunk + 1; k < b.length; k++) if (b[k - 1] === 0x0a && !isWs(b[k])) { e = k; break; }
+        if (!e) e = b.length;
+      }
+      ids.push(...this.encodeBytes(b.subarray(s, e), parseSpecial));
+      s = e;
+    }
+    return ids;
+  }
+
+  encodeBytes(b, parseSpecial) {
     const x = this.x, m0 = this.mark();
     try {
-      const b = enc.encode(text), tp = this.put(b);
+      const tp = this.put(b);
       const sb = x.bpl_tok_scratch_bytes(b.length), cap = x.bpl_tok_max_ids(b.length);
+      if (!sb || !cap) throw new EngineError(`the text is too long to encode (${b.length} bytes in one piece)`);
       const sp = this.alloc(sb, 8), ip = this.alloc(4 * cap, 4), np = this.alloc(4, 4);
       const rc = x.bpl_tok_encode(this.tok, tp, b.length, parseSpecial ? 1 : 0, ip, cap, np, sp, sb);
       if (rc) throw new EngineError(`tokenizer: status ${rc}`);
       return Array.from(new Int32Array(this.mem.buffer, ip, this.dv.getUint32(np, true)));
     } finally { this.release(m0); }
   }
+
 
   // Streaming decoder: push(id) returns the text completed by that token (UTF-8 split across tokens is
   // held until it completes); finish() returns what is left.

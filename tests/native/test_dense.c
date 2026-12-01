@@ -284,23 +284,27 @@ static int run_generate(const char *model, const char *refp, const char *pol, co
     return 0;
 }
 
-// Find a metadata key in a GGUF buffer and return the offset of its value (after the type), or 0.
+// Find a metadata key in a GGUF buffer and return the offset of its value (after the type), or 0. The
+// callers read or write at most 16 bytes of the value, which must lie inside the buffer.
 static size_t key_value(const unsigned char *b, size_t n, const char *key) {
     size_t kl = strlen(key);
-    for (size_t i = 8; i + 8 + kl + 4 < n; i++)
+    for (size_t i = 8; i + 8 + kl + 4 + 16 <= n; i++)
         if (!memcmp(b + i + 8, key, kl) && b[i] == (unsigned char) kl && !b[i + 1]) return i + 8 + kl + 4;
     return 0;
 }
 
-// Find a tensor's info in a GGUF buffer by name and return the offset of its type field, or 0.
+// Find a tensor's info in a GGUF buffer by name and return the offset of its type field, or 0. The whole
+// tensor info (name, dimension count, dimensions, type, offset) must lie inside the buffer.
 static size_t tensor_type_at(const unsigned char *b, size_t n, const char *name) {
     size_t nl = strlen(name);
-    for (size_t i = 8; i + 8 + nl + 4 < n; i++) {
+    for (size_t i = 8; i + 8 + nl + 4 <= n; i++) {
         if (memcmp(b + i + 8, name, nl) || b[i] != (unsigned char) nl || b[i + 1]) continue;
         size_t p = i + 8 + nl;
         uint32_t nd; memcpy(&nd, b + p, 4);
         if (nd < 1 || nd > 4) continue;
-        return p + 4 + 8 * (size_t) nd;
+        size_t type_at = p + 4 + 8 * (size_t) nd;
+        if (type_at + 4 + 8 > n) continue;                   // type (u32) and data offset (u64) included
+        return type_at;
     }
     return 0;
 }

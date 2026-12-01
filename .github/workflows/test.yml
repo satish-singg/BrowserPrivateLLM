@@ -40,3 +40,15 @@ jobs:
       - run: bash scripts/10_test_app.sh
         env:
           BPL_REQUIRE_BROWSER: "1"
+  # devustad: once every test above has passed on a push, publish the site with this commit under
+  # /devustad/ (and main's latest tested commit at the root), see deploy.yml
+  deploy-devustad:
+    needs: [kernels, reference-tiny]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/devustad'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/deploy.yml
+    with:
+      dev_sha: ${{ github.sha }}
+    secrets: inherit

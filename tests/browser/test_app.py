@@ -163,8 +163,11 @@ try:
         check(not served_paths, f"the server refuses paths outside app/ and build/*.wasm, however encoded ({served_paths or 'all 404'})")
         # the three copies of the policy agree: the local server, the public site's _headers, the page's <meta>
         pub = {}
-        for line in open(os.path.join(ROOT, "tools", "pages", "_headers")).read().split("\n/build/")[0].splitlines():
-            if line.startswith("  ") and ": " in line:
+        block = None                               # the headers of the "/*" rule (every file)
+        for line in open(os.path.join(ROOT, "tools", "pages", "_headers")).read().splitlines():
+            if line and not line.startswith((" ", "#")):
+                block = line.strip()
+            elif block == "/*" and line.startswith("  ") and ": " in line:
                 k, v = line.strip().split(": ", 1); pub[k] = v
         meta = page.get_attribute('meta[http-equiv="Content-Security-Policy"]', "content")
         check(pub == _H and meta == _H["Content-Security-Policy"].replace("; frame-ancestors 'none'", ""),

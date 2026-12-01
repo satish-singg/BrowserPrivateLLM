@@ -1,6 +1,11 @@
-# Publishes the app at https://quantum-rishi.in (Cloudflare Pages project "quantum-rishi") after the tests
-# workflow has passed on main, or by hand (Run workflow). The site is built by scripts/11_build_site.sh from
-# the commit the tests ran on; its _headers file sets the security policy and cross-origin isolation.
+# Publishes the site on Cloudflare Pages (project "quantum-rishi"). One deployment holds both sites:
+#   https://quantum-rishi.in/           main: the released app
+#   https://quantum-rishi.in/devustad/  devustad: new work, tried here before it is merged into main
+# It runs after the tests workflow has passed on main (workflow_run), from the tests workflow's last job
+# after a push to devustad has passed (workflow_call, with that commit), or by hand (Run workflow). Each
+# site is built by scripts/11_build_site.sh from its branch's latest commit whose tests passed (or the
+# commit given), so a push to one branch never puts an untested commit of the other online. The main
+# site's _headers file (security policy, cross-origin isolation) applies to both.
 # Needs the repository secrets CLOUDFLARE_API_TOKEN (permission: Account / Cloudflare Pages / Edit) and
 # CLOUDFLARE_ACCOUNT_ID; without them the deploy step is skipped (with a warning after the tests, and as a
 # failure when the workflow is run by hand).
@@ -10,15 +15,22 @@ on:
     workflows: [tests]
     types: [completed]
     branches: [main]
+  workflow_call:
+    inputs:
+      dev_sha:
+        description: the devustad commit to publish under /devustad/ (its tests have just passed)
+        type: string
+        required: false
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: deploy
   cancel-in-progress: true
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -26,13 +38,32 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+      - name: Choose the commits (per branch, the latest whose tests passed)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last() { gh run list --repo "$GITHUB_REPOSITORY" --workflow tests --branch "$1" --event push --status success --limit 1 --json headSha --jq '.[0].headSha // empty'; }
+          MAIN_SHA="$(last main)"; DEV_SHA="${{ inputs.dev_sha }}"
+          [[ -n "$DEV_SHA" ]] || DEV_SHA="$(last devustad)"
+          [[ -n "$MAIN_SHA" ]] || { echo "::error::no commit on main has passed the tests"; exit 1; }
+          echo "main: $MAIN_SHA"; echo "devustad: ${DEV_SHA:-none}"
+          echo "MAIN_SHA=$MAIN_SHA" >> "$GITHUB_ENV"; echo "DEV_SHA=$DEV_SHA" >> "$GITHUB_ENV"
+      - run: git checkout -q "$MAIN_SHA"
       - uses: actions/setup-node@v5
         with: { node-version: '22' }
       - uses: actions/setup-python@v6
         with: { python-version: '3.12' }
       - run: bash scripts/00_setup.sh
       - run: bash scripts/11_build_site.sh
+      - name: The development site (devustad) under /devustad/
+        if: env.DEV_SHA != ''
+        run: |
+          git worktree add -q "$RUNNER_TEMP/dev" "$DEV_SHA"
+          bash "$RUNNER_TEMP/dev/scripts/00_setup.sh"
+          bash "$RUNNER_TEMP/dev/scripts/11_build_site.sh" --path devustad
+          mkdir -p build/site/devustad
+          cp -R "$RUNNER_TEMP/dev/build/site/." build/site/devustad/
       - name: Deploy to Cloudflare Pages
         if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
         run: |
