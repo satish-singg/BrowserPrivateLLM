@@ -18,6 +18,7 @@ const attached = [];              // { name, size, text } waiting to go with the
 const MiB = (b) => (b / 2 ** 20).toFixed(0);
 const KB = (b) => (b < 2 ** 20 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 2 ** 20).toFixed(1)} MiB`);
 let nextRid = 1;
+const TOUCH = matchMedia('(pointer: coarse)').matches;      // phones and tablets: a shorter hint, no keyboard shortcuts
 
 // The default model (the one loaded when the page opens) is remembered in this browser only.
 const PREF_KEY = 'bpl.defaultModel';
@@ -58,7 +59,7 @@ function refresh() {
   $('stop').hidden = !generating;
   $('stop').disabled = !generating;
   $('input').disabled = !loaded;
-  $('input').placeholder = loaded ? `Message ${loaded.short}  (Enter to send, Shift+Enter for a new line)` : 'Load a model to start chatting';
+  $('input').placeholder = loaded ? (TOUCH ? `Message ${loaded.short}` : `Message ${loaded.short}  (Enter to send, Shift+Enter for a new line)`) : 'Load a model to start chatting';
   $('cancel').hidden = !(pending && (pending.op === 'download' || pending.op === 'load'));
   $('attachBtn').disabled = readingFiles;
   $('newChat').disabled = working || (!messages.length && !turn);
