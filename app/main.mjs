@@ -388,7 +388,7 @@ worker.onmessage = (e) => {
     const failed = pending.failed;
     pending = null;
     if (m.op === 'download' && failed) request('stored');   // show how much is stored, to resume
-    else if (m.op === 'download' && !loaded && justDownloaded) {        // a finished download: start using it
+    else if (m.op === 'download' && justDownloaded) {     // a finished download: start using it (replacing any model loaded)
       const d = storedModels.find((x) => x.id === justDownloaded && x.verified);
       justDownloaded = null;
       if (d) loadStored(d);

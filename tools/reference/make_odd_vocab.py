@@ -43,4 +43,5 @@ w.write_header_to_file()
 w.write_kv_data_to_file()
 w.write_tensors_to_file()
 w.close()
-print(f"wrote {out}: {len(toks)} tokens, {len(merges)} merges (byte 0x01 without a token: token {one}{f"; ' the' twice: tokens {dup} and {len(toks) - 1}" if dup is not None else ""})")
+twice = "" if dup is None else f"; ' the' twice: tokens {dup} and {len(toks) - 1}"
+print(f"wrote {out}: {len(toks)} tokens, {len(merges)} merges (byte 0x01 without a token: token {one}{twice})")

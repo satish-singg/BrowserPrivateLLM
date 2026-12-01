@@ -9,12 +9,15 @@
 //     and its shape (default system message, every turn, the answer prompt) always; chatFormat;
 //   * sampling: greedy and top-k 1 are argmax; top-p keeps the smallest nucleus; draws follow the
 //     tempered probabilities;
-//   * splitThinking.
+//   * splitThinking;
+//   * app/engine.mjs encodeCuts: where long text is cut for the tokenizer (pieces bounded, cuts only at the
+//     two kinds of place and never at a kind turned off, always at a character boundary).
 //   node tests/node/test_app_logic.mjs PYTHON LLAMA_CPP_DIR
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { Sha256 } from '../../app/sha256.mjs';
+import { encodeCuts } from '../../app/engine.mjs';
 import { parseMarkdown } from '../../app/markdown.mjs';
 import { renderQwen3, renderSmolLM2, chatFormat, SMOLLM2_SYSTEM, partsText, sample, argmax, splitThinking, messageWithFiles, decodeAttachment,
   ATTACHMENT_NOTE, pickModel, seededRandom } from '../../app/chat.mjs';
@@ -151,6 +154,29 @@ print(json.dumps([t.render(messages=m, add_generation_prompt=True, bos_token="<|
     return !f || m.url !== `${cfg.hf_endpoint}/${f.repo}/resolve/${f.revision}/${f.path}` || m.size !== f.size || m.sha256 !== f.sha256;
   });
   check(MODELS.length >= 2 && !bad.length, `every model in app/models.mjs matches its pin in config/models.json (${bad.map((m) => m.id).join(', ') || 'all'})`);
+}
+
+// ---- where long text is cut for the tokenizer
+{
+  const te = new TextEncoder();
+  const pieces = (b, cuts) => cuts.map((e, i) => b.subarray(i ? cuts[i - 1] : 0, e));
+  const text = ('Hello world, this is line one.\nSecond line here and more words follow\n  indented\n' + 'é'.repeat(50) + ' tail\n').repeat(40);
+  const b = te.encode(text);
+  const all = encodeCuts(b, 64, 256), noNl = encodeCuts(b, 64, 256, false, true), noSp = encodeCuts(b, 64, 256, true, false);
+  const okEnd = (c, buf = b) => c[c.length - 1] === buf.length && c.every((e, i) => e > (i ? c[i - 1] : 0));
+  const atNl = (e) => b[e - 1] === 0x0a && !(b[e] === 0x20 || (b[e] >= 9 && b[e] <= 13));
+  const atSp = (e) => b[e] === 0x20 && b[e - 1] > 0x20 && b[e - 1] < 0x7f && /[A-Za-z]/.test(String.fromCharCode(b[e + 1]));
+  const inner = (c) => c.slice(0, -1);
+  check(okEnd(all) && okEnd(noNl) && okEnd(noSp) && inner(all).every((e) => atNl(e) || atSp(e)) &&
+        inner(noNl).every((e) => !atNl(e) || atSp(e)) && inner(noNl).every(atSp) && inner(noSp).every(atNl) &&
+        pieces(b, all).every((p) => p.length <= 256) && all.length > 20,
+        `encodeCuts: ${all.length} pieces of at most 256 bytes, cut only after a line break or before a space, and not at a kind turned off (an added token spans it)`);
+  const run = te.encode('é'.repeat(5000) + '日本'.repeat(3000)), rc = encodeCuts(run, 64, 256);
+  check(okEnd(rc, run) && pieces(run, rc).every((p) => p.length <= 256 && (p[0] & 0xc0) !== 0x80),
+        `encodeCuts: a ${run.length}-byte run with no safe place is cut into pieces of at most 256 bytes, each starting at a character`);
+  const big = te.encode('`a'.repeat(1 << 20)), bc = encodeCuts(big, 64 << 10, 256 << 10);
+  check(okEnd(bc, big) && pieces(big, bc).every((p) => p.length <= 256 << 10),
+        `encodeCuts: a 2 MiB single line of backtick runs is cut into ${bc.length} pieces of at most 256 KiB`);
 }
 
 // ---- Markdown as models write it, parsed to plain objects (never HTML)

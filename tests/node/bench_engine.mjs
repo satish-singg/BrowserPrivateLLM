@@ -4,7 +4,7 @@
 // Each figure is the best of 3 runs. Prints a table and, with BPL_BENCH_JSON=path, writes the figures.
 //   node tests/node/bench_engine.mjs MODEL.gguf [MODEL.gguf ...]
 //   BPL_BENCH_THREADS=1,2,4 node tests/node/bench_engine.mjs MODEL.gguf     (thread counts; default 1, 2, 4,
-//                                                                          ... up to the machine's cores)
+//                                                         ... below the machine's cores, then cores - 1 and cores)
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,7 +17,9 @@ const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../.
 const cores = os.availableParallelism ? os.availableParallelism() : os.cpus().length;
 let counts = [1];
 for (let t = 2; t < Math.min(cores, 16); t *= 2) counts.push(t);
+if (cores > 2) counts.push(Math.min(cores - 1, 16));          // all but one core
 if (cores > 1) counts.push(Math.min(cores, 16));
+counts.sort((a, b) => a - b);
 counts = [...new Set(counts)];
 if (process.env.BPL_BENCH_THREADS) counts = process.env.BPL_BENCH_THREADS.split(',').map(Number).filter((n) => n >= 1 && n <= 16);
 const ST = await WebAssembly.compile(fs.readFileSync(path.join(root, 'build/engine_simd.wasm')));

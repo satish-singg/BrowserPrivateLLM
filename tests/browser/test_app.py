@@ -247,6 +247,23 @@ try:
         check(page.input_value("#input") == "again" and page.locator("#chips .chip").count() == 1,
               "a message that does not fit is refused and its text and file are restored")
         page.locator("#chips .chip button").click()
+        # stress: a 2 MiB single line of 1,048,576 backtick runs and 1.9 MB of ordinary text: the message is
+        # built and encoded in bounded pieces (no argument-count limit, no giant tokenizer call), refused as
+        # too long for the context, and given back
+        ticks = os.path.join(ROOT, "build", "tok", "attach_ticks.txt")
+        open(ticks, "w").write("`a" * (1 << 20))
+        prose = os.path.join(ROOT, "build", "tok", "attach_prose.txt")
+        open(prose, "w").write(("The quick brown fox jumps over the lazy dog. " * 23 + "\n") * 1800)
+        page.set_input_files("#attach", [ticks, prose])
+        page.wait_for_function("() => document.querySelectorAll('#chips .chip').length === 2", timeout=30000)
+        page.evaluate("document.getElementById('err').textContent = ''")
+        page.fill("#input", "big")
+        page.click("#send")
+        page.wait_for_function("() => document.getElementById('err').textContent.includes('does not fit')", timeout=120000)
+        check(page.input_value("#input") == "big" and page.locator("#chips .chip").count() == 2,
+              f"a 2 MiB single line of a million backtick runs and 1.9 MB of text are encoded and refused as too long, and given back ({page.text_content('#err')[:90]})")
+        for _ in range(2):
+            page.locator("#chips .chip button").first.click()
         page.fill("#maxTokens", "32")
 
         # 2c. Stop while the prompt is read: the message is withdrawn and given back; the next one works
@@ -288,6 +305,14 @@ try:
         page.get_by_role("button", name="Delete", exact=True).click()
         page.get_by_role("button", name="Download", exact=True).wait_for(timeout=30000)
         check(True, "deleted from the browser's storage")
+        # a download started from the model panel while another model is loaded: once it is stored, the new
+        # model is loaded and the panel closes by itself
+        page.evaluate("document.getElementById('modelInfo').textContent = ''")   # so the next load is seen
+        page.get_by_role("button", name="Download", exact=True).click()
+        page.wait_for_function("() => document.getElementById('modelInfo').textContent.includes('loaded in')", timeout=60000)
+        page.wait_for_timeout(300)
+        check(page.is_hidden("#setup") and "verified" in page.text_content("#storedRow"),
+              "a model downloaded while another is loaded is loaded at once, and the model panel closes")
 
         # 4. a broken file fails and leaves nothing loaded; then a file the user picks
         page.set_input_files("#file", MODEL)

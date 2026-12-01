@@ -86,6 +86,15 @@ check(engine.model !== 0 && hp.nLayer > 0 && logits.length === hp.nVocab && logi
   const ids = engine.encode('é'.repeat(3000), true, 64, 256);
   engine.encodeBytes = real;
   check(biggest <= 256 && n >= 23 && ids.length > 0, `a 6,000-byte run without a safe place is encoded in ${n} pieces of at most ${biggest} bytes`);
+  // a 2 MiB single line (a million runs of backticks) with the app's limits: bounded pieces, bounded memory
+  const before = engine.mem.buffer.byteLength;
+  biggest = 0; n = 0;
+  engine.encodeBytes = (b, ps) => { biggest = Math.max(biggest, b.length); n++; return real(b, ps); };
+  const big = engine.encode('`a'.repeat(1 << 20), false);
+  engine.encodeBytes = real;
+  const grew = (engine.mem.buffer.byteLength - before) / 2 ** 20;
+  check(big.length > 0 && biggest <= 256 << 10 && grew < 64,
+    `a 2 MiB single line is encoded in ${n} pieces of at most ${(biggest / 1024).toFixed(0)} KiB (${big.length} ids), the memory growing by ${grew.toFixed(0)} MiB`);
 }
 let again = null;
 try { await engine.loadModel(sourceOf(data), OPTS); } catch (e) { again = e; }
