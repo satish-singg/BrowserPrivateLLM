@@ -9,23 +9,66 @@
 
 const NEED_MORE = -22;
 const ENCODE_CHUNK = 64 << 10;    // bytes of text per tokenizer call (its scratch is about 124 bytes per byte)
-const enc = new TextEncoder(), dec = new TextDecoder();
+const enc = new TextEncoder(), textDec = new TextDecoder();
+// browsers refuse to decode a view of shared memory (the threaded build's), so the bytes are copied first
+const dec = { decode: (u) => textDec.decode(u.buffer instanceof ArrayBuffer ? u : u.slice()) };
 
 export class EngineError extends Error {}
 
+const HELPER_STACK = 1 << 20;
+const E_THREADS = -24;            // BPL_E_THREADS (engine/kernels/status.h)     // each helper thread's stack (the engine's frames are small)
+
 export class Engine {
-  // wasm: bytes or a compiled WebAssembly.Module of build/engine_scalar.wasm or engine_simd.wasm
-  static async create(wasm) {
+  // wasm: bytes or a compiled WebAssembly.Module of build/engine_scalar.wasm, engine_simd.wasm or
+  // engine_simd_mt.wasm. The _mt build runs on a shared memory; with threads > 1 and spawn, it starts
+  // threads - 1 helper threads: spawn({ module, memory, tid, stackTop }) must start app/engine_thread.mjs
+  // with that data in a new worker and return an object with terminate(). The engine then uses as many
+  // threads as have started within readyMs (engine.threads). The thread that calls eval must be allowed to
+  // block (a worker, or Node's main thread). dispose() stops the helpers. If a helper stops responding
+  // during an eval, the engine stops all of them and finishes that eval, and all later ones, on one thread.
+  static async create(wasm, { threads = 1, spawn = null, readyMs = 10000 } = {}) {
     const mod = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
-    const inst = await WebAssembly.instantiate(mod, {});
-    return new Engine(inst);
+    const shared = WebAssembly.Module.imports(mod).some((i) => i.kind === 'memory');
+    let memory = null, inst;
+    if (shared) {
+      memory = new WebAssembly.Memory({ initial: 1024, maximum: 65535, shared: true });   // 64 MiB, up to 4 GiB
+      inst = await WebAssembly.instantiate(mod, { env: { memory } });
+    } else {
+      inst = await WebAssembly.instantiate(mod, {});
+    }
+    const e = new Engine(inst, memory);
+    e.module = mod;
+    if (shared && threads > 1 && spawn) await e.startThreads(threads, spawn, readyMs);
+    return e;
   }
 
-  constructor(inst) {
+  constructor(inst, memory = null) {
     this.x = inst.exports;
-    this.mem = this.x.memory;
+    this.mem = memory || this.x.memory;
     this.top = (this.x.__heap_base.value + 63) & ~63;
     this.model = 0;
+    this.threads = 1;
+    this.helpers = [];
+  }
+
+  async startThreads(n, spawn, readyMs = 10000) {
+    const want = Math.min(n, 16) - 1;
+    for (let t = 1; t <= want; t++) {
+      const bottom = this.alloc(HELPER_STACK, 16);
+      try { this.helpers.push(spawn({ module: this.module, memory: this.mem, tid: t, stackTop: bottom + HELPER_STACK })); } catch { break; }
+    }
+    const t0 = Date.now();
+    while (this.x.bpl_pool_ready() < this.helpers.length && Date.now() - t0 < readyMs) await new Promise((r) => setTimeout(r, 5));
+    this.threads = this.x.bpl_pool_set_threads(1 + this.x.bpl_pool_ready());
+    return this.threads;
+  }
+
+  // Stop the helper threads (the engine continues on one thread).
+  dispose() {
+    if (this.x.bpl_pool_set_threads) this.x.bpl_pool_set_threads(1);
+    for (const h of this.helpers) { try { h.terminate(); } catch { /* already gone */ } }
+    this.helpers = [];
+    this.threads = 1;
   }
 
   // ---- memory: a bump allocator above __heap_base (everything the engine keeps lives there)
@@ -170,7 +213,13 @@ export class Engine {
       new Int32Array(this.mem.buffer, tp, tokens.length).set(tokens);
       const rows = allRows ? tokens.length : 1;
       const lp = this.alloc(4 * rows * V, 64);
-      const rc = x.bpl_dense_eval(this.model, tp, tokens.length, pos0, lp, allRows ? 1 : 0);
+      let rc = x.bpl_dense_eval(this.model, tp, tokens.length, pos0, lp, allRows ? 1 : 0);
+      if (rc === E_THREADS) {
+        // a helper thread stopped responding: stop them all (so none can come back to a finished task) and
+        // run the same tokens again on this thread (they rewrite the same KV cache rows and logits)
+        this.dispose();
+        rc = x.bpl_dense_eval(this.model, tp, tokens.length, pos0, lp, allRows ? 1 : 0);
+      }
       if (rc) throw new EngineError(`eval failed (status ${rc})`);
       return new Float32Array(this.mem.buffer.slice(lp, lp + 4 * rows * V));
     } finally { this.release(m0); }

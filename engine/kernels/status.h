@@ -26,5 +26,6 @@
 #define BPL_E_GGUF              (-21)  // the GGUF file is malformed (see bpl_gguf_error for the reason)
 #define BPL_E_NEED_MORE         (-22)  // the GGUF header continues past the bytes given (*need says how many)
 #define BPL_E_UNSUPPORTED       (-23)  // the model needs an architecture, tensor type or feature not implemented
+#define BPL_E_THREADS           (-24)  // a helper thread stopped responding (the pool is back to one thread)
 
 #endif

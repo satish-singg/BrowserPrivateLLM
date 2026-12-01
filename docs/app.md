@@ -68,7 +68,7 @@ The message starts with a note that the attached files are data to answer the qu
 
 A message that does not fit in the context is refused before anything runs, and its text and files are given back, as they are when the message is stopped before any answer appears.
 
-The whole file has to fit in the context, and the prompt is read at the engine's prompt speed (with one thread, about 85 ms per token for Qwen3-0.6B on an 8-core Xeon, so a 3,000-token file takes about four minutes); the page shows the progress, and Stop works while the prompt is being read.
+The whole file has to fit in the context, and the prompt is read at the engine's prompt speed (with one thread, about 85 ms per token for Qwen3-0.6B on an 8-core Xeon, so a 3,000-token file takes about four minutes; threads shorten that); the page shows the progress, and Stop works while the prompt is being read.
 
 ## Files
 
@@ -78,13 +78,14 @@ The whole file has to fit in the context, and the prompt is read at the engine's
 | `markdown.mjs` | Markdown of answers to DOM nodes, never through HTML |
 | `worker.mjs` | Coordinator worker: engine, download and verification, loading, generation |
 | `engine.mjs` | JavaScript host of the WebAssembly engine ([runtime.md](runtime.md)), shared with the Node tests |
+| `engine_thread.mjs` | One helper thread of the engine, started by the coordinator worker as a nested worker |
 | `chat.mjs` | The Qwen3 chat template and sampling |
 | `sha256.mjs` | Incremental SHA-256 for verifying downloads |
 | `models.mjs` | The pinned download catalog |
 
 ## Behaviour
 
-- **Engine build.** The SIMD128 build when the browser supports it, otherwise scalar; one thread. The activation quantiser follows ggml's reference policy.
+- **Engine build.** The SIMD128 build when the browser supports it, otherwise scalar. Where the page is cross-origin isolated (the site sends COOP and COEP) and the browser reports more than one core, the threaded SIMD128 build runs with all cores on a 2-core device, otherwise one fewer than the cores so the browser keeps one, at most 8; the engine line under the model picker names the build and the number of threads. If the threaded engine cannot start, or a helper thread stops responding, the engine continues on one thread and the line says so. The activation quantiser follows ggml's reference policy.
 - **Context and memory.** Chosen before loading: 4,096, 8,192 (the default) or 16,384 tokens, lowered to the model's trained context when that is shorter (the page then says so), with an fp16 KV cache of 112 KiB per token for Qwen3-0.6B. With the Q8_0 weights (610 MiB) that is about 1.1, 1.6 or 2.5 GiB of WebAssembly memory; Q4_K_M needs about 230 MiB less. Before any of it is reserved, the whole need is checked against a budget: where the browser reports the device's memory (`navigator.deviceMemory`, Chrome and Edge), half of it; everywhere, the 4 GiB a tab can address. A model that does not fit is refused with the memory it needs and a suggestion (a shorter context or a smaller model). A load that fails or is cancelled destroys the half-made model and gives its memory back, and the worker starts every load on a fresh engine instance anyway.
 - **Worker protocol.** Every request to the worker carries an id, and every reply carries that id and the request type, ending with `finished`. One request runs at a time and another is refused while it runs; Stop is the exception and interrupts the running download, load or generation. A failed or stopped message is withdrawn by identity, so a late reply from another request can never remove the wrong turn.
 - **Chat formats.** The worker picks the format from the loaded file: Qwen3 for `qwen3` files, SmolLM2 for `llama` files with the `smollm` tokenizer; any other file is refused with a message. **Qwen3:** `chat.mjs` renders Qwen3's template exactly (tested against the model's own Jinja template), including dropping the reasoning of earlier turns and the empty `<think></think>` block when "think first" is off. The app makes one change: an earlier answer whose reasoning is empty keeps its empty `<think>\n\n</think>\n\n` block (the template drops it). The conversation then continues exactly the tokens already in the KV cache, so a new turn reads only the new message, not the whole history again. An answer with real reasoning is still stripped of it, so the next turn reads that answer again. Control tokens are separate parts: text a user types, such as `<|im_start|>`, is tokenized as text and cannot open a new turn. **SmolLM2:** its template as stored in its files (tested against them): a default system message ("You are a helpful AI assistant named SmolLM, trained by Hugging Face") unless the chat starts with one, then every message as `<|im_start|>role\ncontent<|im_end|>\n`; SmolLM2 has no thinking mode, so the Think chip is hidden while it is loaded. Both stop at `<|im_end|>` or `<|endoftext|>`.

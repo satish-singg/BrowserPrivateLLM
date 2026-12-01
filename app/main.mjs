@@ -9,7 +9,7 @@ const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 const worker = new Worker(new URL('./worker.mjs', import.meta.url), { type: 'module' });
 const messages = [];              // the conversation: { role, content }
-let loaded = null;                // { id, name, short, nCtx } of the loaded model
+let loaded = null;                // { id, name, short, nCtx, chat, thinking, build, threads } of the loaded model
 let storedModels = [], readingFiles = false, setupOpen = true;
 let pending = null;               // the running worker request: { rid, op, label }
 let turn = null;                  // the message being answered
@@ -50,6 +50,8 @@ function showSetup(open) {
   refresh();
   if (open) window.scrollTo({ top: 0, behavior: 'smooth' });
 }
+
+const engineText = (b, threads) => `Engine: WebAssembly ${b === 'simd' ? 'SIMD128' : 'scalar'}, ${threads > 1 ? `${threads} threads` : 'one thread'}`;
 
 function refresh() {
   const generating = pending?.op === 'generate';
@@ -325,7 +327,7 @@ worker.onmessage = (e) => {
   const mine = !!pending && m.rid === pending.rid;
   const isTurn = turn && m.rid === turn.rid;
   switch (m.type) {
-    case 'ready': $('engineInfo').textContent = `Engine: WebAssembly ${m.build === 'simd' ? 'SIMD128' : 'scalar'}, one thread`; break;
+    case 'ready': $('engineInfo').textContent = engineText(m.build, m.threads); break;
     case 'stored': storedModels = m.models; renderStored(); break;
     case 'progress':
       if (!setupOpen) showSetup(true);
@@ -335,8 +337,9 @@ worker.onmessage = (e) => {
     case 'loaded': {
       const c = m.id && storedModels.find((x) => x.id === m.id);
       loaded = { id: m.id, name: m.name, short: c ? `${c.family || c.name}${c.quant ? ` ${c.quant.split(' ')[0]}` : ''}` : m.name.replace(/\.gguf$/i, ''), nCtx: m.nCtx,
-        chat: m.chat, thinking: m.thinking };
+        chat: m.chat, thinking: m.thinking, build: m.build, threads: m.threads };
       $('progressBox').hidden = true; rate = null;
+      $('engineInfo').textContent = engineText(m.build, m.threads);
       $('modelInfo').textContent = `Loaded ${m.name}: ${m.hp.nLayer} layers, width ${m.hp.nEmbd}, vocabulary ${m.hp.nVocab}; loaded in ${m.seconds.toFixed(1)} s; ` +
         `context ${m.nCtx} tokens${m.nCtx < m.requestedCtx ? ` (the model's trained context; ${m.requestedCtx} was asked for)` : ''}; ` +
         `uses ${MiB(m.memoryMiB * 2 ** 20)} MiB of memory in this browser`;
@@ -349,6 +352,7 @@ worker.onmessage = (e) => {
     case 'prompt': if (isTurn) turn.div.querySelector('.stats').textContent = `reading the prompt: ${m.done} / ${m.total} tokens`; break;
     case 'token': if (isTurn) { turn.div.querySelector('.stats').textContent = ''; turn.text += m.text; drawAssistant(); } break;
     case 'done':
+      if (loaded && m.threads && m.threads !== loaded.threads) { loaded.threads = m.threads; $('engineInfo').textContent = engineText(loaded.build, m.threads); }
       if (!isTurn) break;
       // stopped before any answer (also while still thinking): as if never sent, so no half-finished
       // reasoning goes into the conversation

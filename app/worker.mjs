@@ -18,21 +18,53 @@ import { CHATS, chatFormat, sample, seededRandom } from './chat.mjs';
 const CONTEXTS = [2048, 4096, 8192, 16384];
 let nCtx = 8192;
 let engine = null, wasmModule = null, build = '', ctx = [], stopIds = [], chat = null;
+// Threads: the shared-memory build where the page is cross-origin isolated (which shared memory needs) and
+// the device has more than one core. All cores on a 2-core device, else one left for the browser itself,
+// at most 8; the helpers are nested workers (app/engine_thread.mjs).
+let mtModule = null, threads = 1;
+const spawnHelper = (data) => {
+  const w = new Worker(new URL('./engine_thread.mjs', import.meta.url), { type: 'module' });
+  w.postMessage(data);
+  return w;
+};
 let busy = false, stopFlag = false, abort = null, wake = null;
 const tick = () => new Promise((r) => setTimeout(r, 0));   // lets a 'stop' message in between steps
 
 class Stopped extends Error { constructor(what) { super(`${what} stopped`); } }
 
+const engineUrl = (b) => new URL(`../build/engine_${b}.wasm`, import.meta.url);
+
 async function init(post) {
   for (const b of ['simd', 'scalar']) {      // SIMD128 when the browser supports it
     try {
-      const bytes = await (await fetch(new URL(`../build/engine_${b}.wasm`, import.meta.url))).arrayBuffer();
+      const bytes = await (await fetch(engineUrl(b))).arrayBuffer();
       wasmModule = await WebAssembly.compile(bytes);
       build = b;
       break;
     } catch (e) { if (b === 'scalar') throw new Error(`cannot load the engine: ${e.message}`); }
   }
-  post({ type: 'ready', build });
+  const cores = navigator.hardwareConcurrency || 1;
+  if (build === 'simd' && self.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined' && cores > 1 && typeof Worker !== 'undefined') {
+    try {
+      const bytes = await (await fetch(engineUrl('simd_mt'))).arrayBuffer();
+      mtModule = await WebAssembly.compile(bytes);
+      threads = Math.min(8, cores <= 2 ? cores : cores - 1);
+    } catch { mtModule = null; threads = 1; }
+  }
+  post({ type: 'ready', build, threads });
+}
+
+// A fresh engine for each model: the threaded one when available (a device that cannot give it its shared
+// memory, or start its helpers, gets the one-thread engine instead).
+async function newEngine() {
+  if (mtModule) {
+    try {
+      const e = await Engine.create(mtModule, { threads, spawn: spawnHelper });
+      if (e.threads > 1) return e;
+      e.dispose();
+    } catch { /* fall back to one thread */ }
+  }
+  return Engine.create(wasmModule);
 }
 
 // The browser's private storage (OPFS). It needs a secure page (https, or this computer) and a browser that
@@ -158,7 +190,7 @@ async function download(post, id) {
 // Loading replaces the current model: the old one is dropped first, and after a failure none is loaded.
 // The whole model is copied into WebAssembly memory, so the file is closed again when loading ends.
 async function load(post, msg) {
-  if (engine) { engine = null; ctx = []; post({ type: 'unloaded' }); }
+  if (engine) { engine.dispose(); engine = null; ctx = []; post({ type: 'unloaded' }); }
   let source, label, close = () => {};
   if (msg.from === 'opfs') {
     const m = catalog(msg.id);
@@ -183,9 +215,10 @@ async function load(post, msg) {
     } };
     label = f.name;
   } else throw new Error('load needs {from: "opfs", id} or {from: "file", file}');
+  let e = null;
   try {
     const want = CONTEXTS.includes(msg.nCtx) ? msg.nCtx : 8192;
-    const e = await Engine.create(wasmModule);     // a fresh instance: memory from any earlier model is released
+    e = await newEngine();     // a fresh instance: memory from any earlier model is released
     const t0 = performance.now();
     let next = 0;
     // a memory budget where the browser tells the device's memory (Chrome, Edge: in GB, at most 8): half of it,
@@ -204,7 +237,10 @@ async function load(post, msg) {
     if (e.tokenId('<|im_start|>') < 0 || !ids.length) throw new Error('this model has no <|im_start|> and <|im_end|> tokens; it is not a chat model the app knows');
     engine = e; stopIds = ids; nCtx = hp.nCtx; ctx = []; chat = format;
     post({ type: 'loaded', id: msg.from === 'opfs' ? msg.id : null, name: label, hp, build, seconds: (performance.now() - t0) / 1000, nCtx, requestedCtx: want,
-      memoryMiB: e.mem.buffer.byteLength / 2 ** 20, chat: format, thinking: CHATS[format].thinking });
+      memoryMiB: e.mem.buffer.byteLength / 2 ** 20, chat: format, thinking: CHATS[format].thinking, threads: e.threads });
+  } catch (err) {
+    if (e && e !== engine) e.dispose();      // a failed load stops its helper threads
+    throw err;
   } finally { close(); }
 }
 
@@ -259,7 +295,7 @@ async function generate(post, { messages, thinking, sampling, maxTokens }) {
   const tail = dec.finish();
   if (tail) post({ type: 'token', text: tail });
   const tGen = (performance.now() - t1) / 1000;
-  post({ type: 'done', stats: stats({ prefillSeconds: tPrefill, tokens: n, seconds: tGen, tokensPerSecond: n / Math.max(tGen, 1e-9), stopped: stopFlag }) });
+  post({ type: 'done', threads: engine.threads, stats: stats({ prefillSeconds: tPrefill, tokens: n, seconds: tGen, tokensPerSecond: n / Math.max(tGen, 1e-9), stopped: stopFlag }) });
 }
 
 async function remove(post, id) {
@@ -299,3 +335,4 @@ self.onmessage = async (e) => {
     post({ type: 'error', message: err.message || String(err), stopped: err instanceof Stopped });
   } finally { busy = false; post({ type: 'finished' }); }
 };
+

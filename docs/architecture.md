@@ -1,6 +1,6 @@
 # Architecture
 
-This is the design the engine is built towards. **Status:** the app today runs the whole model in the coordinator worker on one thread (a single-threaded SIMD128 or scalar engine build, [app.md](app.md)). The worker pool, its shared-memory kernel builds, the job control block and the barrier described below exist and are tested in the kernel package (`05_test_node.sh`), but compute workers do not run the model yet; that is the next step of phase 5 ([roadmap.md](roadmap.md)). Until then the kernel registry and arena are module-wide state used by one thread.
+This is the design the engine is built towards. **Status:** the app runs the whole model in the coordinator worker with the engine's own thread pool (`engine/kernels/pool.c`): the threaded SIMD128 build where the page is cross-origin isolated and the device has more than one core, otherwise a single-threaded SIMD128 or scalar build ([app.md](app.md)). Not built yet: jobs that cover several tensors, prefill tiles, a start-up benchmark for the thread count and the relaxed-SIMD choice ([roadmap.md](roadmap.md)). The kernel package also has a JavaScript worker pool with a job control block, validated partitions and cancellation (`tests/node/pool.mjs`, tested by `05_test_node.sh`); the engine's pool below is the one the app runs.
 
 One small WebAssembly module is instantiated once per worker over a single shared memory. The page never computes: a coordinator worker runs the model, compute workers split each job, and the page draws the chat.
 
@@ -49,33 +49,32 @@ The plan is computed before any tensor is ingested, from metadata alone, and the
 | KV cache | Session; size = layers x 2 x KV heads x head size x context x element size | 224 MiB at fp16, 448 MiB at f32 |
 | Activations | One layer at a time, reused across layers: residual, normed input, Q/K/V, attention scores for one head block, gate/up, quantised activation | under 2 MiB per token for step; scales with tile size for prefill |
 | LM head output | Per step | 151,936 x 4 B = 594 KiB for full logits |
-| Stacks, guards, job control | Session | about 2 MiB for 8 workers |
+| Helper stacks | Session | 1 MiB per helper thread (7 MiB at 8 threads) |
 | Load staging | During load only | one transport chunk (a few MiB) plus one partial block; the GGUF file is never held whole, and both layouts are written straight into the tensor's final place, so peak memory while loading is the plan above plus the staging chunk |
 
 The LM head is the largest single matmul (151,936 rows). Greedy decoding needs only the argmax, so each worker reduces its row range to a (best value, index) pair and the coordinator combines them; sampling with temperature computes logits in row chunks and keeps a running maximum and sum for the softmax. Full logits are materialised only for tests and when the caller asks.
 
 ## Jobs and dispatch
 
-A job is a list of (tensor, row range, output) parts over one shared quantised activation, so one barrier can cover several tensors. Q, K and V, and gate and up, are separate tensors in GGUF and may even have different types; they are dispatched as one job with several parts, never concatenated into one weight matrix. Rows are split by bytes rather than by count, so tensors of different widths balance across workers. A layer of Qwen3 then needs about five barriers (QKV, attention, output projection, gate+up, down), roughly 140 per token plus the LM head.
+A task is a function over a range of items (output rows of one weight matrix, or attention heads) with a grain. For a matmul the coordinator quantises the activation rows once, then the threads take chunks of output rows from a shared atomic counter until none are left; the grain is the row count divided by 8 x threads, rounded up to a multiple of 16 and at least 16, so a slow thread holds up at most a small chunk. Attention takes one query head at a time, each thread with its own score buffer. Every output row and head is computed by exactly one thread with the same code as on one thread, so the logits are bit-identical for any thread count, and a task smaller than its grain runs on the coordinator alone. Norms, RoPE, SiLU and the residual stay on the coordinator. A layer takes one barrier per weight matrix and one for attention; dispatching Q, K and V, and gate and up, as one job of several parts (they are separate GGUF tensors, possibly of different types, and are never concatenated) is the next step.
 
 ## Threads and the barrier
 
-The coordinator writes the job into a control block in shared memory, sets `done = T`, increments a generation counter and notifies it. Each worker waits on the generation counter in a loop that re-checks the value after every wake-up, starting from the generation current when it joined, computes its parts and decrements `done`; the worker that brings it to zero notifies the coordinator. The coordinator spins for at most 200 microseconds, then waits on `done` in slices, re-checking a FAIL flag and a job deadline between slices. Browsers forbid `Atomics.wait` on the main thread, so the coordinator is itself a worker.
+`app/engine.mjs` starts threads - 1 helper workers (`app/engine_thread.mjs`). Each instantiates the same module on the shared memory, sets its stack pointer to its own 1 MiB stack from the engine's allocator, and runs `bpl_thread_loop`, which never returns. Browsers forbid `Atomics.wait` on the main thread, so the coordinator is itself a worker; the helpers are its nested workers.
 
-- **Partitions.** The coordinator validates a job's row boundaries before publishing it: T + 1 non-decreasing integers from 0 to the tensor's row count, so no row is skipped or computed twice; empty ranges are allowed.
-- **Tiles and heartbeat.** Each worker computes its range in tiles (256 rows by default; the tile size must be a positive integer) and increments a shared progress counter after each tile.
-- **Cancel.** Cancellation names a job generation: any thread that shares the memory can request it at any time, including while the job runs (the Stop button), and workers stop at their next tile boundary. A request for a job that has already finished, or for an earlier job, changes nothing. The job is reported as cancelled only if a worker actually skipped work, so a job that computed every row is never reported cancelled; a cancelled job's output is incomplete and is discarded. A job can also be cancelled before it starts.
-- **Failure.** A worker that hits a checked error or an exception sets FAIL with its id and code and notifies. A worker that crashes, exits or hangs stops the heartbeat; the coordinator fails the job when progress has not moved for the stall timeout, so a long job on a busy or throttled machine is not mistaken for a dead worker. Either way the job fails with a clear error, the pool is closed, and a fresh pool can be started.
-- **Worker count.** Chosen by a start-up benchmark, capped at 8, not taken from `navigator.hardwareConcurrency` alone.
-- **Memory.** The control block and worker stacks sit right after `__heap_base`, and the arena of the checked calls starts after them, so no tensor, activation or output can be placed on a stack. `07_bench.sh` reports throughput and barrier round-trip time for 1, 2, 4 and 8 workers.
+- **Barrier.** The coordinator publishes the task (function, context, count, grain), sets `busy = T - 1`, increments a generation counter and notifies it. Each helper waits on the generation in a loop that re-checks it after every wake-up (after 4,096 plain loads first, as work often follows within microseconds), takes chunks, then decrements `busy`; the one that brings it to zero notifies. The coordinator takes chunks too, then waits on `busy` in one-second slices.
+- **Failure.** Every finished chunk moves a shared progress counter. If `busy` has not reached zero and progress has not moved for 30 s, the task fails with `BPL_E_THREADS` and the pool drops to one thread; `engine.mjs` then terminates every helper (so none can return to a finished task) and runs the same evaluation again on one thread, which rewrites the same KV cache rows and gives the right logits. Helpers that have not started within 10 s are not used.
+- **Thread count.** All cores on a 2-core device, otherwise `navigator.hardwareConcurrency` - 1 so the browser keeps a core, at most 8.
+- **Shared memory.** It needs cross-origin isolation (COOP and COEP). Browsers refuse to decode text from a view of shared memory, so `engine.mjs` copies the bytes first.
+- **Measuring.** `07_bench.sh --engine` reports prompt and decode tokens/s with 1, 2, 4, ... threads on every fetched model.
 
 ## Builds selected at run time
 
 | Build | Used when |
 | --- | --- |
-| SIMD128, threads | Default when the page is cross-origin isolated |
-| SIMD128, single thread | The page is not cross-origin isolated |
-| Relaxed SIMD | It validates, `bpl_probe_matmul` returns the exact results, and the start-up benchmark (warm-up, several windows, a 10 % margin) shows it faster; the choice holds for the model session ([kernels.md](kernels.md)) |
+| SIMD128, threads (`engine_simd_mt.wasm`) | The page is cross-origin isolated and the device has more than one core |
+| SIMD128, single thread (`engine_simd.wasm`) | Otherwise, or when the threaded engine cannot start |
+| Relaxed SIMD | Kernel package only for now: to be chosen when it validates, `bpl_probe_matmul` returns the exact results, and a start-up benchmark (warm-up, several windows, a 10 % margin) shows it faster ([kernels.md](kernels.md)) |
 | Scalar | WebAssembly SIMD is unavailable; also the correctness baseline |
 | Native | Parity tests and profiling outside the browser |
 

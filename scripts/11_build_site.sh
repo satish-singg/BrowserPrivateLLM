@@ -5,8 +5,9 @@
 #                                  forwarded to /
 #   index.html, *.mjs, style.css,  the app (app/ of the repository), at the root of the site
 #   og.png
-#   build/engine_scalar.wasm       the engines the app loads
-#   build/engine_simd.wasm
+#   build/engine_scalar.wasm       the engines the app loads (engine_simd_mt.wasm: the threaded one, on a
+#   build/engine_simd.wasm         shared memory, with app/engine_thread.mjs for its helper threads)
+#   build/engine_simd_mt.wasm
 #   manifest.json                  SHA-256 and size of every file, and the source commit
 #   .nojekyll                      serve the files as they are
 # The site is rebuilt from scratch every time, so it is always the current source (nothing to resume).
@@ -37,7 +38,7 @@ cp -R "$BPL_ROOT/app/." "$SITE/"          # the app at the root of the site, its
 # worker asks for ./build/ (which also works when the site is served under a path such as /devustad/)
 sed -i.bak -e 's#new URL(`\.\./build/engine_#new URL(`./build/engine_#' "$SITE/worker.mjs" && rm -f "$SITE/worker.mjs.bak"
 grep -q 'new URL(`./build/engine_' "$SITE/worker.mjs" || { echo "[11_build_site] FAILED: could not point the worker at ./build/"; exit 1; }
-cp "$BPL_BUILD/engine_scalar.wasm" "$BPL_BUILD/engine_simd.wasm" "$SITE/build/"
+cp "$BPL_BUILD/engine_scalar.wasm" "$BPL_BUILD/engine_simd.wasm" "$BPL_BUILD/engine_simd_mt.wasm" "$SITE/build/"
 cp "$BPL_ROOT/tools/pages/_headers" "$BPL_ROOT/tools/pages/_redirects" "$SITE/"
 touch "$SITE/.nojekyll"
 COMMIT="$(git -C "$BPL_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"

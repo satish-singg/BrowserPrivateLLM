@@ -19,7 +19,7 @@ The first target model is Qwen3-0.6B. The kernels are C (`wasm_simd128.h` intrin
 
 - **WebAssembly engine.** The whole engine as one 115 KB module with a plain JavaScript host; in Node the scalar build reproduces the native engine bit for bit and the SIMD build passes the same gates against llama.cpp.
 
-- **Browser app.** A chat page that downloads Qwen3-0.6B (Q4_K_M or Q8_0) once into the browser's private storage (resumable, SHA-256 checked) or reads a GGUF file you pick, and runs it in the tab with the WebAssembly engine ([docs/app.md](docs/app.md)). Threads, which will make it several times faster, are next. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`); when they pass on `main`, the site is published at https://quantum-rishi.in on Cloudflare Pages (`.github/workflows/deploy.yml`).
+- **Browser app.** A chat page that downloads Qwen3-0.6B (Q4_K_M or Q8_0) once into the browser's private storage (resumable, SHA-256 checked) or reads a GGUF file you pick, and runs it in the tab with the WebAssembly engine ([docs/app.md](docs/app.md)). It runs the engine on several threads (at most 8) where the page is cross-origin isolated and the device has more than one core. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`); when they pass on `main`, the site is published at https://quantum-rishi.in on Cloudflare Pages (`.github/workflows/deploy.yml`).
 
 The phases are in [docs/roadmap.md](docs/roadmap.md).
 
@@ -90,11 +90,11 @@ BrowserPrivateLLM/
 | `00_setup.sh` | Installs the pinned Zig inside the project, and Node.js 22 LTS into `.tools/node/` if no Node.js 22+ is present |
 | `01_fetch_models.sh` | Downloads the enabled entries of `config/models.json` with HTTP Range resumption; verifies size and SHA-256; `--only ID,...` and `--include-disabled` |
 | `02_build_reference.sh` | Fetches llama.cpp at the pinned commit, builds `bpl_reference` (system compiler or Zig), runs the tiny-model check, then produces `reference/` for each model; `--models ID,...`, `--threads N`, `--tiny-only` |
-| `03_build_engine.sh` | Builds the five WebAssembly kernel variants, `tokenizer.wasm` and the whole engine (`engine_scalar.wasm`, `engine_simd.wasm`) into `build/`, with the exact compiler command next to each file; rebuilds only when sources, flags or the compiler change |
+| `03_build_engine.sh` | Builds the five WebAssembly kernel variants, `tokenizer.wasm` and the whole engine (`engine_scalar.wasm`, `engine_simd.wasm`, and the threaded `engine_simd_mt.wasm`) into `build/`, with the exact compiler command next to each file; rebuilds only when sources, flags or the compiler change |
 | `04_test_native.sh` | Builds and runs the native kernel tests, including a host in a separate translation unit; writes the fixture for the native-vs-WebAssembly parity test |
 | `05_test_node.sh` | Native tests, then parity, fp16, Q8_0 and thread tests in Node.js, the Q8_0 parity test against the pinned ggml (when `build/reference/` exists), then the offline fetcher test; exits non-zero on any failure |
 | `06_test_tokenizer.sh` | Tokenizer tests natively and as WebAssembly: Unicode tables against the oracle, lossy UTF-8, the committed Qwen3 fixture, the tiny model's fixture, and every fetched model on its own vocabulary |
-| `07_bench.sh` | Single-thread benchmark on every Qwen3-0.6B tensor shape (synthetic, and real tensors when the model is present), then 1-8 workers on a 272 MiB matrix |
+| `07_bench.sh` | Kernel benchmark on every Qwen3-0.6B tensor shape (synthetic, and real tensors when the model is present) and 1-8 workers on a 272 MiB matrix; whole-model prompt and decode tokens/s with 1, 2, 4, ... threads on every fetched model (`--engine` or `--kernels` for one part) |
 | `08_test_model.sh` | GGUF reader against `inventory.json` (and fuzzed on the tiny models); the runtime layer-local and whole-model against llama.cpp for every model with reference data, natively and as WebAssembly; `--models ID,...` |
 | `09_serve_app.sh` | Builds the engine if needed and serves the app at `http://127.0.0.1:8080/app/` (`--port N`); says so if it is already being served |
 | `10_test_app.sh` | The app's logic in Node, then the whole app in headless Chrome with the tiny model |

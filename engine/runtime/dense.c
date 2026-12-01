@@ -4,6 +4,7 @@
 #include "../kernels/fp16.h"
 #include "../kernels/q8_0.h"
 #include "../kernels/kquant.h"
+#include "../kernels/pool.h"
 #include "../kernels/status.h"
 
 typedef uint8_t u8;
@@ -239,14 +240,14 @@ static int make_layout(const bpl_dense_hparams *hp, const bpl_dense_opts *o, con
     L->act_g = p; p = up(p + 4 * B * F, 64);
     L->act_u = p; p = up(p + 4 * B * F, 64);
     L->act_o = p; p = up(p + 4 * B * D, 64);
-    L->act_xs = p; p = up(p + 4 * (maxk / 32), 64);
-    L->act_sc = p; p = up(p + 4 * (u64) o->n_ctx, 64);
+    L->act_xs = p; p = up(p + 4 * B * (maxk / 32), 64);
+    L->act_sc = p; p = up(p + 4 * (u64) BPL_POOL_MAX_THREADS * o->n_ctx, 64);       // attention scores, per thread
     L->act_rc = p; p = up(p + 4 * B * (hp->head_dim / 2), 64);
     L->act_rs = p; p = up(p + 4 * B * (hp->head_dim / 2), 64);
     L->act_logit = p; p = up(p + 4 * (u64) hp->n_vocab, 64);
-    L->act_xq = p; p = up(p + maxk, 64);
-    L->act_xd = p; p = up(p + 4 * (maxk / 256 + 1), 64);
-    L->act_bs = p; p = up(p + 2 * (maxk / 16 + 1), 64);
+    L->act_xq = p; p = up(p + B * maxk, 64);                    // every batch row's quantised activations
+    L->act_xd = p; p = up(p + 4 * B * (maxk / 256 + 1), 64);
+    L->act_bs = p; p = up(p + 2 * B * (maxk / 16 + 1), 64);
     L->stage = p; p = up(p + STAGE_BYTES, 64);
     L->total = p;
     return p < LAYOUT_LIMIT && db < LAYOUT_LIMIT && kvb < LAYOUT_LIMIT ? BPL_OK : BPL_E_RANGE;
@@ -425,22 +426,43 @@ static void rmsnorm(const float *x, const float *w, float *y, u32 n, float eps) 
     for (u32 i = 0; i < n; i++) y[i] = x[i] * scale * w[i];
 }
 
-// out (rows x w->rows) = in (rows x w->K) times the weight, one activation row at a time. The
-// activations are quantised as ggml does for the weight's type: Q8_0 for Q8_0 weights, Q8_K for k-quants.
-static int matmul(bpl_dense *m, wt *w, const float *in, u32 rows, float *out) {
-    for (u32 r = 0; r < rows; r++) {
-        const float *x = in + (u64) r * w->K;
-        float *o = out + (u64) r * w->rows;
-        int rc;
-        if (w->kind == K_Q8) {
-            if ((rc = bpl_quantize_x_q8_0(x, w->K, m->xq, m->xs, m->o.policy))) return rc;
-            if ((rc = bpl_matmul_q8_0(w->t, m->xq, m->xs, o, 0, w->rows))) return rc;
-        } else {
-            if ((rc = bpl_quantize_x_q8_k(x, w->K, m->xq, m->xd, m->bs))) return rc;
-            if ((rc = bpl_matmul_k(w->t, m->xq, m->xd, m->bs, o, 0, w->rows))) return rc;
-        }
+// out (rows x w->rows) = in (rows x w->K) times the weight. The activations are quantised as ggml does
+// for the weight's type (Q8_0 for Q8_0 weights, Q8_K for k-quants), every row once, on this thread; then
+// the weight's rows are shared out among the pool's threads, each computing its rows for every activation
+// row. Each output is computed by one thread with the same code, so any number of threads gives the
+// same bits.
+typedef struct { bpl_dense *m; wt *w; u32 rows; float *out; } mm_job;
+
+static int mm_task(void *c, u32 i0, u32 i1, u32 tid) {
+    (void) tid;
+    const mm_job *j = (const mm_job *) c;
+    const wt *w = j->w;
+    const u32 K = w->K;
+    for (u32 r = 0; r < j->rows; r++) {
+        float *o = j->out + (u64) r * w->rows;
+        int8_t *xq = j->m->xq + (u64) r * K;
+        int rc = w->kind == K_Q8 ? bpl_matmul_q8_0(w->t, xq, j->m->xs + (u64) r * (K / 32), o, i0, i1)
+                                 : bpl_matmul_k(w->t, xq, j->m->xd + (u64) r * (K / 256), j->m->bs + (u64) r * (K / 16), o, i0, i1);
+        if (rc) return rc;
     }
     return BPL_OK;
+}
+
+static int matmul(bpl_dense *m, wt *w, const float *in, u32 rows, float *out) {
+    const u32 K = w->K;
+    for (u32 r = 0; r < rows; r++) {
+        const float *x = in + (u64) r * K;
+        int8_t *xq = m->xq + (u64) r * K;
+        int rc = w->kind == K_Q8 ? bpl_quantize_x_q8_0(x, K, xq, m->xs + (u64) r * (K / 32), m->o.policy)
+                                 : bpl_quantize_x_q8_k(x, K, xq, m->xd + (u64) r * (K / 256), m->bs + (u64) r * (K / 16));
+        if (rc) return rc;
+    }
+    // chunks of 16 rows or more, about eight per thread, so faster cores take more of them
+    const u32 T = bpl_pool_threads();
+    u32 grain = w->rows / (T * 8);
+    grain = grain < 16 ? 16 : (grain + 15) / 16 * 16;
+    mm_job j = {m, w, rows, out};
+    return bpl_pool_run(mm_task, &j, w->rows, grain);
 }
 
 static void rope_tables(bpl_dense *m, u32 pos0, u32 n) {
@@ -481,11 +503,53 @@ static void kv_put(const bpl_dense *m, u8 *base, u64 idx, float v) {
     if (m->o.kv_f16) ((uint16_t *) base)[idx] = bpl_f32_to_fp16(v); else ((float *) base)[idx] = v;
 }
 
+// Attention of heads [h0, h1) for rows 0..n at positions pos0.., on the queries in m->q and the KV cache
+// rows already written; each thread keeps its scores in its own part of m->sc.
+typedef struct { bpl_dense *m; const u8 *kc, *vc; u32 n, pos0; } attn_job;
+
+static int attn_task(void *c, u32 h0, u32 h1, u32 tid) {
+    const attn_job *jb = (const attn_job *) c;
+    const bpl_dense *m = jb->m;
+    const u32 HD = m->hp.head_dim, NH = m->hp.n_head, NKV = m->hp.n_head_kv, grp = NH / NKV;
+    const u32 Q = NH * HD, KVD = NKV * HD;
+    float *sc = m->sc + (u64) tid * m->o.n_ctx;
+    const float scale = 1.0f / bpl_sqrtf((float) HD);
+    for (u32 r = 0; r < jb->n; r++) {
+        const u32 p = jb->pos0 + r;
+        const float *qr = m->q + (u64) r * Q;
+        float *ar = m->att + (u64) r * Q;
+        for (u32 h = h0; h < h1; h++) {
+            const float *qh = qr + h * HD;
+            const u32 kvh = h / grp;
+            float mx = -1.0f / 0.0f;
+            for (u32 j = 0; j <= p; j++) {                 // kq = K . q, then softmax(kq * scale)
+                float s = 0.0f;
+                const u64 kb = (u64) j * KVD + (u64) kvh * HD;
+                for (u32 d = 0; d < HD; d++) s += kv_get(m, jb->kc, kb + d) * qh[d];
+                s = s * scale;
+                sc[j] = s;
+                if (s > mx) mx = s;
+            }
+            double sum = 0.0;
+            for (u32 j = 0; j <= p; j++) { float e = bpl_expf(sc[j] - mx); sc[j] = e; sum += (double) e; }
+            const float inv = (float) (1.0 / sum);
+            for (u32 j = 0; j <= p; j++) sc[j] *= inv;
+            float *oh = ar + h * HD;
+            for (u32 d = 0; d < HD; d++) {
+                float acc = 0.0f;
+                for (u32 j = 0; j <= p; j++) acc += kv_get(m, jb->vc, (u64) j * KVD + (u64) kvh * HD + d) * sc[j];
+                oh[d] = acc;
+            }
+        }
+    }
+    return BPL_OK;
+}
+
 // Attention sub-layer on rows x[0..n) at positions pos0..: leaves the output projection's input in
 // m->att and the contribution in out.
 static int attn_block(bpl_dense *m, u32 il, const float *x, u32 n, u32 pos0, float *out) {
     const bpl_dense_hparams *hp = &m->hp;
-    const u32 D = hp->n_embd, HD = hp->head_dim, NH = hp->n_head, NKV = hp->n_head_kv, grp = NH / NKV;
+    const u32 D = hp->n_embd, HD = hp->head_dim, NH = hp->n_head, NKV = hp->n_head_kv;
     const u32 Q = NH * HD, KVD = NKV * HD;
     if ((u64) pos0 + n > m->o.n_ctx || n == 0 || n > m->o.n_batch) return BPL_E_RANGE;
     const float *wn = (const float *) W(m, il, L_ATTN_NORM)->dst;
@@ -510,35 +574,9 @@ static int attn_block(bpl_dense *m, u32 il, const float *x, u32 n, u32 pos0, flo
         u64 base = (u64) (pos0 + r) * KVD;
         for (u32 d = 0; d < KVD; d++) { kv_put(m, kc, base + d, kr[d]); kv_put(m, vc, base + d, vr[d]); }
     }
-    const float scale = 1.0f / bpl_sqrtf((float) HD);
-    for (u32 r = 0; r < n; r++) {
-        const u32 p = pos0 + r;
-        const float *qr = m->q + (u64) r * Q;
-        float *ar = m->att + (u64) r * Q;
-        for (u32 h = 0; h < NH; h++) {
-            const float *qh = qr + h * HD;
-            const u32 kvh = h / grp;
-            float mx = -1.0f / 0.0f;
-            for (u32 j = 0; j <= p; j++) {                 // kq = K . q, then softmax(kq * scale)
-                float s = 0.0f;
-                const u64 kb = (u64) j * KVD + (u64) kvh * HD;
-                for (u32 d = 0; d < HD; d++) s += kv_get(m, kc, kb + d) * qh[d];
-                s = s * scale;
-                m->sc[j] = s;
-                if (s > mx) mx = s;
-            }
-            double sum = 0.0;
-            for (u32 j = 0; j <= p; j++) { float e = bpl_expf(m->sc[j] - mx); m->sc[j] = e; sum += (double) e; }
-            const float inv = (float) (1.0 / sum);
-            for (u32 j = 0; j <= p; j++) m->sc[j] *= inv;
-            float *oh = ar + h * HD;
-            for (u32 d = 0; d < HD; d++) {
-                float acc = 0.0f;
-                for (u32 j = 0; j <= p; j++) acc += kv_get(m, vc, (u64) j * KVD + (u64) kvh * HD + d) * m->sc[j];
-                oh[d] = acc;
-            }
-        }
-    }
+    attn_job j = {m, kc, vc, n, pos0};
+    int rc2 = bpl_pool_run(attn_task, &j, NH, 1);           // the heads are shared out among the threads
+    if (rc2) return rc2;
     return matmul(m, W(m, il, L_O), m->att, n, out);
 }
 

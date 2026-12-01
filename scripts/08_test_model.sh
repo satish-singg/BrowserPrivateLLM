@@ -9,9 +9,12 @@
 #     weight, stale and invalid handles;
 #   * engine load lifecycle on the tiny models (app/engine.mjs, both WebAssembly builds): loads that fail at
 #     any stage leave the engine as before and leak nothing, then the same engine loads and evaluates;
+#   * the threaded engine on the tiny models (engine_simd_mt.wasm): 2, 3 and 4 threads bit-identical to one,
+#     helpers that never start, fail to spawn or die leave a working engine with the right logits;
 #   * layer-local: every engine sub-layer on llama.cpp's own input, per prompt (the strict check);
 #   * the same runs on the WebAssembly engine (app/engine.mjs in Node): the scalar build bit-identical to
-#     the native engine, the SIMD build layer-local and whole-model within the gates;
+#     the native engine, the SIMD build layer-local and whole-model within the gates, the threaded build
+#     (4 threads) bit-identical to the single-thread SIMD build on every run;
 #   * whole model: teacher-forced logits on every recorded row and free-running greedy decoding, per
 #     prompt, plus single-token prefill (bit-identical to batched) and the fp16 KV cache on the first
 #     prompt; the logit gates are scaled by the float64 reference's distance from llama.cpp (deq/).
@@ -54,7 +57,7 @@ build() {
 }
 COMMON="-std=c11 -Wall -Wextra -Werror -ffp-contract=off -D_POSIX_C_SOURCE=200809L"
 build test_gguf "-O1 -g $COMMON -fsanitize=undefined -fsanitize-trap=undefined" "$BPL_ROOT/tests/native/test_gguf.c" "$E/gguf/gguf.c"
-build test_dense "-O3 -march=native $COMMON" "$BPL_ROOT/tests/native/test_dense.c" "$E/runtime/dense.c" "$E/gguf/gguf.c" "$E/kernels/q8_0.c" "$E/kernels/kquant.c"
+build test_dense "-O3 -march=native $COMMON" "$BPL_ROOT/tests/native/test_dense.c" "$E/runtime/dense.c" "$E/gguf/gguf.c" "$E/kernels/q8_0.c" "$E/kernels/kquant.c" "$E/kernels/pool.c"
 
 FAILED=0
 # step ID TITLE INPUT_FILES... -- COMMAND...: run COMMAND (its last output line is the result) unless the
@@ -112,6 +115,9 @@ for entry in "${MODELS[@]}"; do
       step "$mid/lifecycle_$b" "engine load lifecycle ($b)" "$gguf" "$BPL_BUILD/engine_$b.wasm" "$BPL_ROOT/app/engine.mjs" "$BPL_ROOT/tests/node/test_engine_lifecycle.mjs" -- \
         node "$BPL_ROOT/tests/node/test_engine_lifecycle.mjs" "$BPL_BUILD/engine_$b.wasm" "$gguf"
     done
+    step "$mid/threads" "threaded engine lifecycle (2-4 threads, failing helpers)" "$gguf" "$BPL_BUILD/engine_simd.wasm" "$BPL_BUILD/engine_simd_mt.wasm" \
+      "$BPL_ROOT/app/engine.mjs" "$BPL_ROOT/app/engine_thread.mjs" "$BPL_ROOT/tests/node/test_engine_threads.mjs" -- \
+      node "$BPL_ROOT/tests/node/test_engine_threads.mjs" "$BPL_BUILD" "$gguf"
   fi
   if ! reason="$("$OUT/test_dense" check "$gguf")"; then
     echo "  runtime: not supported yet ($reason); skipped"; continue
@@ -134,14 +140,16 @@ for entry in "${MODELS[@]}"; do
   [[ -f "$ref/single/$first.bin" ]] && run_gen single "$first" f32 single "single-token prefill $first" "$OUT/results/$mid/gen_batch_$first.json"
   [[ -f "$ref/kv_f16/$first.bin" ]] && run_gen kv_f16 "$first" f16 batch "fp16 KV cache $first"
   # the whole engine as WebAssembly: the scalar build bit-identical to native, the SIMD build within the gates
-  run_wasm() {   # BUILD VARIANT_DIR PROMPT KV PREFILL LABEL
-    local b="$1" v="$2" p="$3" kv="$4" pre="$5" label="$6"
+  run_wasm() {   # BUILD VARIANT_DIR PROMPT KV PREFILL LABEL [THREADS]
+    local b="$1" v="$2" p="$3" kv="$4" pre="$5" label="$6" th="${7:-1}"
     local j="$OUT/results/$mid/wasm_${b}_${v}_$p.json" deq nat="$OUT/results/$mid/gen_${v}_$p.json"
     deq="$(deq_for "$v" "$p")"
     local same=""; [[ "$b" == scalar ]] && same="--same-as '$nat' 'the native engine'"
+    # the threaded build: bit-identical to the single-thread SIMD build on the same run
+    [[ "$b" == simd_mt ]] && { nat="$OUT/results/$mid/wasm_simd_${v}_$p.json"; same="--same-as '$nat' 'the single-thread SIMD build'"; }
     step "$mid/wasm_${b}_${v}_$p" "$label" "$gguf" "$ref/$v/$p.bin" "$deq" "$nat" "$BPL_BUILD/engine_$b.wasm" "$BPL_ROOT/app/engine.mjs" \
-      "$BPL_ROOT/tests/node/test_engine_wasm.mjs" -- \
-      bash -c "node '$BPL_ROOT/tests/node/test_engine_wasm.mjs' $b '$gguf' '$ref/$v/$p.bin' '$policy' $kv $pre '$j' && '$PY' '$BPL_ROOT/tools/reference/check_generate.py' '$j' '$deq' $same"
+      "$BPL_ROOT/app/engine_thread.mjs" "$BPL_ROOT/tests/node/test_engine_wasm.mjs" -- \
+      bash -c "BPL_THREADS=$th node '$BPL_ROOT/tests/node/test_engine_wasm.mjs' $b '$gguf' '$ref/$v/$p.bin' '$policy' $kv $pre '$j' && '$PY' '$BPL_ROOT/tools/reference/check_generate.py' '$j' '$deq' $same"
   }
   for p in "${names[@]}"; do run_wasm scalar batch "$p" f32 batch "WebAssembly scalar $p"; done
   for p in "${names[@]}"; do
@@ -152,6 +160,10 @@ for entry in "${MODELS[@]}"; do
   for p in "${names[@]}"; do run_wasm simd batch "$p" f32 batch "WebAssembly SIMD $p"; done
   [[ -f "$ref/single/$first.bin" ]] && run_wasm simd single "$first" f32 single "WebAssembly SIMD single-token prefill $first"
   [[ -f "$ref/kv_f16/$first.bin" ]] && run_wasm simd kv_f16 "$first" f16 batch "WebAssembly SIMD fp16 KV cache $first"
+  # the threaded build (4 threads: the coordinator and 3 helper threads) on the same runs
+  for p in "${names[@]}"; do run_wasm simd_mt batch "$p" f32 batch "WebAssembly SIMD, 4 threads, $p" 4; done
+  [[ -f "$ref/single/$first.bin" ]] && run_wasm simd_mt single "$first" f32 single "WebAssembly SIMD, 4 threads, single-token prefill $first" 4
+  [[ -f "$ref/kv_f16/$first.bin" ]] && run_wasm simd_mt kv_f16 "$first" f16 batch "WebAssembly SIMD, 4 threads, fp16 KV cache $first" 4
 done
 
 if (( FAILED )); then echo "[08_test_model] $FAILED step(s) FAILED"; exit 1; fi

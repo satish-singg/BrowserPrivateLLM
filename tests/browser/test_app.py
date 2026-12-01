@@ -195,6 +195,9 @@ try:
 
         # 2. the downloaded model is loaded at once; chat two turns
         check("memory in this browser" in page.text_content("#modelInfo"), "a finished download is loaded at once")
+        cores = page.evaluate("navigator.hardwareConcurrency")
+        info = page.text_content("#engineInfo")
+        check(cores < 2 or (" threads" in info and "SIMD128" in info), f"the threaded engine runs ({cores} cores): {info}")
         check("context 4096 tokens" in page.text_content("#modelInfo"), "the chosen context size is used")
         check("2 layers" in page.text_content("#modelInfo"), f"model loaded: {page.text_content('#modelInfo')}")
         page.select_option("#sampling", "greedy")

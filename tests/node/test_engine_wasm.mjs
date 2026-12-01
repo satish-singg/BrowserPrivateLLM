@@ -58,7 +58,12 @@ function klRow(p, q) {   // KL(P || Q) from logits, temperature 1
 const argmax = (a) => { let b = 0; for (let i = 1; i < a.length; i++) if (a[i] > a[b]) b = i; return b; };
 
 const r = readBplr(refPath);
-const engine = await Engine.create(fs.readFileSync(path.join(root, `build/engine_${build}.wasm`)));
+// BPL_THREADS=n with the engine_simd_mt build: n threads (the coordinator and n - 1 helper worker threads)
+const THREADS = Math.max(1, Number(process.env.BPL_THREADS || 1) | 0);
+const { Worker } = await import('node:worker_threads');
+const spawn = (data) => new Worker(new URL('../../app/engine_thread.mjs', import.meta.url), { workerData: data });
+const engine = await Engine.create(fs.readFileSync(path.join(root, `build/engine_${build}.wasm`)), { threads: THREADS, spawn });
+if (engine.threads !== THREADS) { console.error(`asked for ${THREADS} threads, the engine runs ${engine.threads}`); process.exit(1); }
 const fd = fs.openSync(modelPath, 'r');
 const source = {
   size: fs.fstatSync(fd).size,
@@ -130,5 +135,6 @@ for (let i = 0; i < r.nGen; i++) {
 const tGen = (performance.now() - t0) / 1000;
 fs.writeFileSync(outPath, JSON.stringify({ rows: r.rows, n_prompt: r.nPrompt, n_gen: r.nGen, full_rows: r.fullRows, logits_hash: hash,
   teacher_forced: rowsOut, greedy_agree_prefix: agree, greedy: gen, llama_gen: Array.from(r.gen),
-  seconds_teacher_forced: tTf, seconds_greedy: tGen, build, seconds_load: tLoad / 1000, tokenizer: tokenizerNote }) + '\n');
-console.error(`${refPath} (${build}): load ${(tLoad / 1000).toFixed(1)} s; ${r.rows} rows teacher-forced in ${tTf.toFixed(1)} s; greedy ${agree}/${r.nGen} in ${tGen.toFixed(1)} s; ${tokenizerNote}`);
+  seconds_teacher_forced: tTf, seconds_greedy: tGen, build, threads: THREADS, seconds_load: tLoad / 1000, tokenizer: tokenizerNote }) + '\n');
+engine.dispose();
+console.error(`${refPath} (${build}, ${engine.threads === 1 ? THREADS : engine.threads} thread(s)): load ${(tLoad / 1000).toFixed(1)} s; ${r.rows} rows teacher-forced in ${tTf.toFixed(1)} s; greedy ${agree}/${r.nGen} in ${tGen.toFixed(1)} s; ${tokenizerNote}`);
