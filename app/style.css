@@ -143,9 +143,21 @@ details.think .thought { padding: 0 14px 10px; color: var(--muted); font-size: 1
 /* composer */
 .composer { position: fixed; left: 0; right: 0; bottom: 0; z-index: 4; background: linear-gradient(to bottom, transparent, var(--bg) 24px); padding-top: 24px; }
 .composer-inner { max-width: 880px; margin: 0 auto; padding: 0 16px 12px; }
-.box { display: flex; align-items: flex-end; gap: 6px; background: var(--surface); border: 1px solid var(--line); border-radius: 20px; padding: 6px; box-shadow: var(--shadow); transition: border-color .15s; }
-.box:focus-within { border-color: var(--accent); }
-.box textarea { flex: 1; min-width: 0; width: 100%; border: 0; outline: 0; background: transparent; resize: none; padding: 8px 4px; max-height: 240px; line-height: 1.5; }
+/* laptops: [paperclip | message | Send] in the rounded frame, then [Think, sampling, length ... private] */
+.box { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 6px; align-items: end; }
+.frame { grid-column: 1 / -1; grid-row: 1; align-self: stretch; background: var(--surface); border: 1px solid var(--line); border-radius: 20px; box-shadow: var(--shadow); transition: border-color .15s; }
+.box:focus-within .frame { border-color: var(--accent); }
+.dropping .frame { border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
+#attachBtn { grid-column: 1; grid-row: 1; margin: 6px 0 6px 6px; }
+.box textarea { grid-column: 2; grid-row: 1; margin: 6px 0; min-width: 0; width: 100%; border: 0; outline: 0; background: transparent; resize: none; padding: 8px 4px; max-height: 240px; line-height: 1.5; }
+#stop, #send { grid-column: 3; grid-row: 1; justify-self: end; margin: 6px 6px 6px 0; }
+.tools { grid-column: 1 / 3; grid-row: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin-top: 8px; padding: 0 6px; font-size: 12.5px; color: var(--muted); min-width: 0; }
+.opts { display: contents; }
+.tools select, .tools input[type=number] { border: 1px solid var(--line); background: var(--surface); border-radius: 8px; padding: 2px 6px; font-size: 12.5px; }
+.tools input[type=number] { width: 64px; }
+.private { grid-column: 3; grid-row: 2; justify-self: end; margin-top: 8px; padding-right: 6px; display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.private svg { width: 13px; height: 13px; color: var(--accent); }
+.p-more { display: none; }
 .icon { border: 0; background: transparent; color: var(--muted); width: 38px; height: 38px; border-radius: 12px; display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .icon:hover:not(:disabled) { background: var(--surface-2); color: var(--ink); }
 .icon.round { border-radius: 50%; }
@@ -153,12 +165,6 @@ details.think .thought { padding: 0 14px 10px; color: var(--muted); font-size: 1
 .icon.send:hover:not(:disabled) { background: var(--accent); color: var(--accent-ink); filter: brightness(1.08); }
 .icon.stop { background: var(--ink); color: var(--bg); }
 .icon.stop:hover:not(:disabled) { background: var(--ink); color: var(--bg); }
-.settings { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin-top: 8px; padding: 0 6px; font-size: 12.5px; color: var(--muted); }
-.settings > * { min-width: 0; }
-.settings select, .settings input[type=number] { border: 1px solid var(--line); background: var(--surface); border-radius: 8px; padding: 2px 6px; font-size: 12.5px; }
-.settings input[type=number] { width: 64px; }
-.private { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; }
-.private svg { width: 13px; height: 13px; color: var(--accent); }
 /* Think: a chip with a bulb, filled when on */
 .chip-toggle { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 11px 0 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); font-size: 12.5px; color: var(--muted); cursor: pointer; user-select: none; transition: background .15s, color .15s, border-color .15s; }
 .chip-toggle svg { width: 15px; height: 15px; }
@@ -166,47 +172,61 @@ details.think .thought { padding: 0 14px 10px; color: var(--muted); font-size: 1
 .chip-toggle:hover { background: var(--surface-2); }
 .chip-toggle:has(input:checked) { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); }
 .chip-toggle:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
-.toggle { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
-.toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-.toggle span { width: 30px; height: 17px; border-radius: 999px; background: var(--line); position: relative; transition: background .15s; }
-.toggle span::after { content: ""; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: var(--surface); transition: transform .15s; box-shadow: 0 1px 2px rgba(0,0,0,.2); }
-.toggle input:checked + span { background: var(--accent); }
-.toggle input:checked + span::after { transform: translateX(13px); }
-.toggle input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
 .chips:empty { display: none; }
 .chip { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 10px; padding: 4px 4px 4px 10px; font-size: 13px; background: var(--surface); }
 .chip button { border: 0; background: none; color: var(--muted); padding: 0 6px; font-size: 15px; border-radius: 6px; }
 .chip button:hover { background: var(--surface-2); color: var(--ink); }
-.dropping .box { border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
-@media (max-width: 640px) { .settings { gap: 6px 12px; } .private { display: none; } .settings input[type=number] { width: 56px; } }
+/* the answer's Copy button: plain text on laptops; its icons show on phones */
+.foot .copy svg { display: none; width: 14px; height: 14px; }
 
 /* ---- Phones only. Everything below sits in phone-sized media rules, so laptops and desktops keep the
-   layout above unchanged. Three shapes: portrait phones (up to 640 px wide), small portrait phones (up to
-   380 px) and phones held sideways (a touch screen at most 500 px tall). ---- */
+   layout above. Three shapes: portrait phones (up to 640 px wide), small portrait phones (up to 380 px)
+   and phones held sideways (a touch screen at most 500 px tall). ---- */
 .phone-only { display: none; }
 @media (max-width: 640px), (pointer: coarse) and (max-height: 500px) {
   html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   .phone-only { display: inline-flex; }
-  /* the message box: paperclip, text, settings button and Send in one rounded line */
   .box textarea { font-size: 16px; max-height: 30vh; }
   .box textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tools { flex-wrap: nowrap; gap: 4px; margin: 0; padding: 0; }
+  .tools .chip-toggle { height: 34px; padding: 0 12px 0 10px; font-size: 13.5px; }
+  .tools .chip-toggle svg { width: 16px; height: 16px; }
+  /* sampling and length: a panel above the box, opened by the settings button */
+  .opts { display: none; }
+  .box.show-settings .opts { display: grid; gap: 12px; position: absolute; left: 8px; right: 8px; bottom: calc(100% + 8px); z-index: 6; padding: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 8px 30px rgba(0,0,0,.16); font-size: 14px; }
+  .opts label { display: flex; align-items: center; gap: 10px; color: var(--muted); }
+  .opts select, .opts input[type=number] { font-size: 16px; padding: 5px 8px; color: var(--ink); }
+  .opts select { flex: 1; min-width: 0; }
+  .opts input[type=number] { width: 90px; }
   #settingsBtn[aria-expanded="true"] { background: var(--surface-2); color: var(--ink); }
-  /* Think and the private note always show; sampling and length when the settings button is pressed */
-  .composer:not(.show-settings) .settings > :not(.private):not(.chip-toggle) { display: none; }
-  .settings { justify-content: space-between; margin-top: 6px; }
-  .composer.show-settings .settings { justify-content: flex-start; gap: 10px 16px; padding: 10px 8px 2px; }
-  .private { display: inline-flex; margin: 0; font-size: 11.5px; color: var(--faint); }
-  .composer.show-settings .private { flex-basis: 100%; justify-content: center; }
-  .settings select, .settings input[type=number] { font-size: 16px; padding: 4px 8px; }
-  .settings input[type=number] { width: 76px; }
+  /* each answer starts its footer with a clear Copy pill; tap the statistics for the details */
+  .foot { flex-wrap: wrap; gap: 6px 10px; }
+  .foot .copy { order: -1; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 999px; padding: 5px 13px 5px 10px; font-size: 13px; color: var(--ink); background: var(--surface); }
+  .foot .copy[hidden] { display: none; }
+  .foot .copy .ic-copy { display: block; }
+  .foot .copy.copied { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: var(--accent-soft); }
+  .foot .copy.copied .ic-copy { display: none; }
+  .foot .copy.copied .ic-done { display: block; }
+  .stats .s-more { display: none; }
+  .stats.full .s-more { display: inline; }
+  .stats:has(.s-more) { cursor: pointer; }
 }
 @media (max-width: 640px) {
-  main { padding: 14px 14px 160px; }
-  #chat .msg { scroll-margin-bottom: 160px; }
+  main { padding: 14px 14px 170px; }
+  #chat .msg { scroll-margin-bottom: 170px; }
   #chat .user { max-width: 88%; }
   .composer { padding-top: 14px; background: linear-gradient(to bottom, transparent, var(--bg) 14px); }
   .composer-inner { padding: 0 10px max(8px, env(safe-area-inset-bottom)); }
+  /* portrait: the message on top; paperclip, Think, settings and Send under it; the note below the box */
+  .frame { grid-row: 1 / span 2; border-radius: 24px; }
+  .box textarea { grid-column: 1 / -1; grid-row: 1; margin: 8px 0 0; padding: 6px 14px 4px; }
+  #attachBtn { grid-column: 1; grid-row: 2; margin: 2px 0 8px 6px; }
+  .tools { grid-column: 2; grid-row: 2; margin: 2px 0 8px; }
+  #stop, #send { grid-column: 3; grid-row: 2; margin: 2px 8px 8px 0; }
+  .private { grid-column: 1 / -1; grid-row: 3; justify-self: center; margin-top: 7px; padding: 0; font-size: 11.5px; color: var(--faint); }
+  .private svg { width: 12px; height: 12px; }
+  .p-more { display: inline; }
 }
 @media (max-width: 380px) {
   .top-inner { gap: 6px; padding: 8px 10px; }
@@ -214,9 +234,11 @@ details.think .thought { padding: 0 14px 10px; color: var(--muted); font-size: 1
   main { padding-left: 12px; padding-right: 12px; }
   .composer-inner { padding-left: 8px; padding-right: 8px; }
   .setup h1 { font-size: 20px; }
+  .private { font-size: 10.5px; }
 }
 @media (pointer: coarse) and (max-height: 500px) {
-  /* sideways: the top bar scrolls away and the private note hides, so the chat keeps most of the screen */
+  /* sideways: one line [paperclip | message | Think, settings | Send], the top bar scrolls away and the
+     note hides, so the chat keeps most of the screen */
   .top { position: static; }
   .top-inner { padding-top: 4px; padding-bottom: 4px; }
   main { padding-top: 10px; padding-bottom: 90px; }
@@ -224,6 +246,12 @@ details.think .thought { padding: 0 14px 10px; color: var(--muted); font-size: 1
   .empty { padding-top: 2vh; }
   .composer { padding-top: 8px; background: linear-gradient(to bottom, transparent, var(--bg) 8px); }
   .composer-inner { padding-bottom: max(6px, env(safe-area-inset-bottom)); }
-  .box textarea { max-height: 28vh; }
+  .box { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+  .frame { grid-row: 1; }
+  .box textarea { grid-column: 2; grid-row: 1; max-height: 28vh; margin: 4px 0; padding: 8px 4px; }
+  #attachBtn { grid-column: 1; grid-row: 1; margin: 4px 0 4px 6px; }
+  .tools { grid-column: 3; grid-row: 1; margin: 4px 0; align-self: end; }
+  #stop, #send { grid-column: 4; grid-row: 1; margin: 4px 6px 4px 0; }
+  .box.show-settings .opts { left: auto; width: 320px; }
   .private { display: none; }
 }

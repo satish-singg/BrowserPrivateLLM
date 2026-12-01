@@ -173,18 +173,36 @@ function addAssistant() {
   typing.append(el('i'), el('i'), el('i'));
   answer.append(typing);
   const foot = el('div', 'foot');
-  const copy = el('button', 'copy', 'Copy');
+  const copy = el('button', 'copy');
   copy.type = 'button'; copy.hidden = true; copy.title = 'Copy the answer as Markdown';
-  foot.append(el('span', 'stats'), copy);
+  copy.append(svgIcon('M7 7h9v9H7zM4 13V4h9', 'ic-copy'), svgIcon('M4 10.5l4 4 8-9', 'ic-done'), el('span', 'label', 'Copy'));
+  const stats = el('span', 'stats');
+  stats.onclick = () => stats.classList.toggle('full');   // on phones: show or hide the details
+  foot.append(stats, copy);
   div.append(think, answer, foot);
   $('chat').append(div);
   div.scrollIntoView({ block: 'end', behavior: 'smooth' });
   return div;
 }
 
+// A small line-drawn icon (fixed paths, never model text).
+function svgIcon(d, cls) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg'), path = document.createElementNS(NS, 'path');
+  svg.setAttribute('viewBox', '0 0 20 20'); svg.setAttribute('aria-hidden', 'true'); svg.setAttribute('class', cls);
+  path.setAttribute('d', d); path.setAttribute('fill', 'none'); path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.6'); path.setAttribute('stroke-linecap', 'round'); path.setAttribute('stroke-linejoin', 'round');
+  svg.append(path);
+  return svg;
+}
+
 function copyText(text, button) {
-  const label = button.textContent;
-  const done = (ok) => { button.textContent = ok ? 'Copied' : 'Copy failed'; setTimeout(() => { button.textContent = label; }, 1400); };
+  const target = button.querySelector('.label') || button;
+  const label = target.textContent;
+  const done = (ok) => {
+    target.textContent = ok ? 'Copied' : 'Copy failed'; button.classList.toggle('copied', ok);
+    setTimeout(() => { target.textContent = label; button.classList.remove('copied'); }, 1400);
+  };
   if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => done(true), () => done(false));
   else done(false);
 }
@@ -289,8 +307,10 @@ function finishTurn(s) {
   const div = turn.div;
   const answer = renderAnswer(turn, true);
   messages.push({ role: 'assistant', content: turn.text });
-  div.querySelector('.stats').textContent = `${s.tokens} tokens at ${s.tokensPerSecond.toFixed(1)} tokens/s · prompt ${s.promptTokens} tokens ` +
-    `(${s.promptTokens - s.reused} read in ${s.prefillSeconds.toFixed(1)} s) · context ${s.contextUsed} / ${s.nCtx}${s.stopped ? ' · stopped' : ''}`;
+  // the speed first; the prompt and context details after it (on phones a tap on the line shows them)
+  div.querySelector('.stats').replaceChildren(
+    el('span', 's-main', `${s.tokens} tokens at ${s.tokensPerSecond.toFixed(1)} tokens/s${s.stopped ? ' · stopped' : ''}`),
+    el('span', 's-more', ` · prompt ${s.promptTokens} tokens (${s.promptTokens - s.reused} read in ${s.prefillSeconds.toFixed(1)} s) · context ${s.contextUsed} / ${s.nCtx}`));
   const copy = div.querySelector('.foot .copy');
   copy.hidden = !answer;
   copy.onclick = () => copyText(answer, copy);
@@ -369,11 +389,14 @@ worker.onerror = (e) => { e.preventDefault(); workerFailed(e.message || 'the wor
 worker.onmessageerror = () => workerFailed('a message from the worker could not be read');
 
 // ---- wiring
-// On phones the answer settings fold away behind a button in the message box (laptops always show them)
-$('settingsBtn').onclick = () => {
-  const open = document.querySelector('.composer').classList.toggle('show-settings');
+// On phones sampling and the answer length open in a panel from the settings button (laptops always show them)
+function showSettings(open) {
+  $('box').classList.toggle('show-settings', open);
   $('settingsBtn').setAttribute('aria-expanded', String(open));
-};
+}
+$('settingsBtn').onclick = (e) => { e.stopPropagation(); showSettings(!$('box').classList.contains('show-settings')); };
+document.addEventListener('click', (e) => { if ($('box').classList.contains('show-settings') && !e.target.closest('#opts, #settingsBtn')) showSettings(false); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') showSettings(false); });
 $('send').onclick = send;
 $('input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
 $('input').addEventListener('input', grow);
