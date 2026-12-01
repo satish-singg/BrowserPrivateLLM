@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # 11_build_site.sh - assembles the static site published at https://quantum-rishi.in on Cloudflare Pages
 # (the CI workflow deploy.yml runs it), in build/site/:
-#   _headers, _redirects           response headers (security policy, cross-origin isolation) and / -> /app/
-#   index.html                     the front door (link-preview tags, then on to app/), for hosts without redirects
-#   app/                           the app, as in the repository
+#   _headers, _redirects           response headers (security policy, cross-origin isolation); old /app/ links
+#                                  forwarded to /
+#   index.html, *.mjs, style.css,  the app (app/ of the repository), at the root of the site
+#   og.png
 #   build/engine_scalar.wasm       the engines the app loads
 #   build/engine_simd.wasm
 #   manifest.json                  SHA-256 and size of every file, and the source commit
@@ -25,9 +26,8 @@ bash "$BPL_ROOT/scripts/03_build_engine.sh" | tail -1
 SITE="$BPL_BUILD/site"
 rm -rf "$SITE"
 mkdir -p "$SITE/build"
-cp -R "$BPL_ROOT/app" "$SITE/app"
+cp -R "$BPL_ROOT/app/." "$SITE/"          # the app at the root; it finds its engine at ../build/, which is /build/ there
 cp "$BPL_BUILD/engine_scalar.wasm" "$BPL_BUILD/engine_simd.wasm" "$SITE/build/"
-cp "$BPL_ROOT/tools/pages/index.html" "$SITE/index.html"
 cp "$BPL_ROOT/tools/pages/_headers" "$BPL_ROOT/tools/pages/_redirects" "$SITE/"
 touch "$SITE/.nojekyll"
 COMMIT="$(git -C "$BPL_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"

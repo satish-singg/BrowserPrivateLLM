@@ -1,3 +1,4 @@
-# The site's address opens the app (copied to build/site/_redirects for Cloudflare Pages).
-/ /app/ 301
-/app /app/ 301
+# The app is at the root of the site; old /app/ links go there (copied to build/site/_redirects for
+# Cloudflare Pages).
+/app /  301
+/app/* /:splat 301

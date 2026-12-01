@@ -26,12 +26,12 @@ The same app is published at https://quantum-rishi.in on Cloudflare Pages (proje
 | File | Purpose |
 |---|---|
 | `_headers` | On every file: the same Content-Security-Policy, cross-origin isolation (COOP `same-origin`, COEP `require-corp`, which WebAssembly threads require), nosniff, no referrer, and a Permissions-Policy that turns off camera, microphone and location. From `tools/pages/_headers` |
-| `_redirects` | `/` and `/app` go to `/app/` |
-| `index.html` | A front page with the link-preview tags that forwards to `app/`, for hosts without redirects |
-| `app/`, `build/engine_*.wasm` | The app and the two engine builds |
+| `_redirects` | Old `/app/` addresses go to `/` |
+| `index.html`, the modules, `style.css`, `og.png` | The app (`app/` of the repository) at the root of the site |
+| `build/engine_*.wasm` | The two engine builds, which the app loads from `../build/` (that is, `/build/`) |
 | `manifest.json` | SHA-256 and size of every file, and the source commit |
 
-The local server sends the same headers (`tools/serve_app_headers.py`), so the app is tested under the same policy and isolation as the public site; the browser test checks that the three copies of the policy (local server, `_headers`, and the page's `<meta>` element, which keeps the policy on hosts that send no headers) agree. Link previews use the title, description and `app/og.png` (made from `tools/pages/og.html`). Devices that report 4 GB of memory or less start with the 4,096-token context.
+The local server sends the same headers (`tools/serve_app_headers.py`), so the app is tested under the same policy and isolation as the public site; the browser test checks that the three copies of the policy (local server, `_headers`, and the page's `<meta>` element, which keeps the policy on hosts that send no headers) agree. Link previews use the title, description and `og.png` (made from `tools/pages/og.html`). Devices that report 4 GB of memory or less start with the 4,096-token context.
 
 ## Getting a model
 

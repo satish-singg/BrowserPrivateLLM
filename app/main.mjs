@@ -77,7 +77,7 @@ function progress(phase, done, total) {
     const bps = (done - rate.d0) / dt, left = (total - done) / bps;
     extra = ` · ${(bps / 1e6).toFixed(1)} MB/s · ${left > 90 ? `${Math.round(left / 60)} min` : `${Math.max(1, Math.round(left))} s`} left`;
   }
-  const what = { download: 'Downloading', verify: 'Checking the SHA-256 of', load: 'Loading' }[phase];
+  const what = { download: 'Downloading', verify: 'Checking the download of', load: 'Loading' }[phase];
   $('progressText').textContent = `${what} ${pending?.label || 'the model'}: ${MiB(done)} / ${MiB(total)} MiB${extra}`;
 }
 
@@ -287,7 +287,7 @@ worker.onmessage = (e) => {
       if (!setupOpen) showSetup(true);
       progress(m.phase, m.done, m.total);
       break;
-    case 'downloaded': $('progressText').textContent = 'Downloaded and verified. Load it to start chatting.'; rate = null; break;
+    case 'downloaded': $('progressText').textContent = 'Downloaded. Load it to start chatting.'; rate = null; break;
     case 'loaded': {
       const c = m.id && storedModels.find((x) => x.id === m.id);
       loaded = { id: m.id, name: m.name, short: c ? `${c.family || c.name}${c.quant ? ` ${c.quant.split(' ')[0]}` : ''}` : m.name.replace(/\.gguf$/i, ''), nCtx: m.nCtx };
