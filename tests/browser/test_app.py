@@ -73,6 +73,17 @@ def serve_model(route, request):
         route.fulfill(status=200, body=data[: len(data) // 3], headers={"Access-Control-Allow-Origin": "*"})   # cut short
 
 
+def opts(page, sampling=None, max_tokens=None):
+    """Answer settings, in the popover behind the settings button."""
+    if not page.is_visible("#settingsPop"):
+        page.click("#settingsBtn")
+    if sampling:
+        page.select_option("#sampling", sampling)
+    if max_tokens:
+        page.fill("#maxTokens", max_tokens)
+    page.keyboard.press("Escape")
+
+
 def chat(page, text, turn):
     page.fill("#input", text)
     page.click("#send")
@@ -149,8 +160,8 @@ try:
         check("memory in this browser" in page.text_content("#modelInfo"), "a finished download is loaded at once")
         check("context 4096 tokens" in page.text_content("#modelInfo"), "the chosen context size is used")
         check("2 layers" in page.text_content("#modelInfo"), f"model loaded: {page.text_content('#modelInfo')}")
-        page.select_option("#sampling", "greedy")
-        page.fill("#maxTokens", "32")
+        opts(page, sampling="greedy")
+        opts(page, max_tokens="32")
         st1 = chat(page, "Hello there", 1)
         st2 = chat(page, "And again", 2)
         check("32 tokens" in st1 and "32 tokens" in st2, f"two turns generated: [{st1}] [{st2}]")
@@ -185,7 +196,7 @@ try:
         check(page.locator("#chips .chip").count() == 16, "at most 16 files can be attached")
         for _ in range(16):
             page.locator("#chips .chip button").first.click()
-        page.fill("#maxTokens", "16")   # too long for the context: the message and its files come back
+        opts(page, max_tokens="16")   # too long for the context: the message and its files come back
         page.evaluate("document.getElementById('maxTokens').value = 3000")
         page.set_input_files("#attach", notes)
         page.fill("#input", "again")
@@ -194,15 +205,15 @@ try:
         check(page.input_value("#input") == "again" and page.locator("#chips .chip").count() == 1,
               "a message that does not fit is refused and its text and file are restored")
         page.locator("#chips .chip button").click()
-        page.fill("#maxTokens", "32")
+        opts(page, max_tokens="32")
 
         # 2c. Stop while the prompt is read: the message is withdrawn and given back; the next one works
         slow["on"] = True
         page.reload()
         page.wait_for_function("() => document.getElementById('modelInfo').textContent.includes('loaded in')", timeout=60000)
         check(True, "the stored model is loaded when the page opens")
-        page.select_option("#sampling", "greedy")
-        page.fill("#maxTokens", "16")
+        opts(page, sampling="greedy")
+        opts(page, max_tokens="16")
         page.set_input_files("#attach", notes)
         page.fill("#input", "Stop me")
         page.click("#send")
@@ -236,8 +247,8 @@ try:
               f"a failed load leaves no model loaded ({page.text_content('#err')[:80]})")
         page.set_input_files("#file", MODEL)
         page.wait_for_function("() => document.getElementById('modelInfo').textContent.includes('loaded in')", timeout=60000)
-        page.select_option("#sampling", "greedy")
-        page.fill("#maxTokens", "16")
+        opts(page, sampling="greedy")
+        opts(page, max_tokens="16")
         st3 = chat(page, "From a file", 1)
         check("16 tokens" in st3, f"chat with a model from a picked file: [{st3}]")
 

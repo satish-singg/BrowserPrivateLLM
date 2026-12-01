@@ -173,16 +173,33 @@ function addAssistant() {
   typing.append(el('i'), el('i'), el('i'));
   answer.append(typing);
   const foot = el('div', 'foot');
-  const copy = el('button', 'copy', 'Copy');
-  copy.type = 'button'; copy.hidden = true; copy.title = 'Copy the answer as Markdown';
-  foot.append(el('span', 'stats'), copy);
+  const copy = el('button', 'act');
+  copy.type = 'button'; copy.hidden = true; copy.title = 'Copy'; copy.setAttribute('aria-label', 'Copy the answer');
+  copy.append(svgIcon('M7 7h9v9H7zM4 13V4h9', 'idle'), svgIcon('M4 10.5l4 4 8-9', 'done'));
+  foot.append(copy, el('span', 'stats'));
   div.append(think, answer, foot);
   $('chat').append(div);
   div.scrollIntoView({ block: 'end', behavior: 'smooth' });
   return div;
 }
 
+// A small line-drawn icon (fixed paths, never model text).
+function svgIcon(d, cls) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg'), path = document.createElementNS(NS, 'path');
+  svg.setAttribute('viewBox', '0 0 20 20'); svg.setAttribute('aria-hidden', 'true'); svg.setAttribute('class', cls);
+  path.setAttribute('d', d); path.setAttribute('fill', 'none'); path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.6'); path.setAttribute('stroke-linecap', 'round'); path.setAttribute('stroke-linejoin', 'round');
+  svg.append(path);
+  return svg;
+}
+
 function copyText(text, button) {
+  if (button.classList.contains('act')) {               // an icon button: a tick for a moment
+    const done = (ok) => { button.classList.toggle('copied', ok); button.title = ok ? 'Copied' : 'Copy failed'; setTimeout(() => { button.classList.remove('copied'); button.title = 'Copy'; }, 1400); };
+    if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => done(true), () => done(false)); else done(false);
+    return;
+  }
   const label = button.textContent;
   const done = (ok) => { button.textContent = ok ? 'Copied' : 'Copy failed'; setTimeout(() => { button.textContent = label; }, 1400); };
   if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => done(true), () => done(false));
@@ -271,6 +288,7 @@ function send() {
   const thinking = $('thinking').checked;
   const sampling = $('sampling').value === 'greedy' ? { greedy: true } : (thinking ? QWEN3_SAMPLING.thinking : QWEN3_SAMPLING.plain);
   turn = { raw, files, userMsg, userDiv, div: addAssistant(), text: '', t0: performance.now() };
+  turn.div.classList.add('live');
   turn.rid = request('generate', { messages, thinking, sampling, maxTokens: Math.max(16, Math.min(3000, +$('maxTokens').value || 512)) });
 }
 
@@ -291,7 +309,8 @@ function finishTurn(s) {
   messages.push({ role: 'assistant', content: turn.text });
   div.querySelector('.stats').textContent = `${s.tokens} tokens at ${s.tokensPerSecond.toFixed(1)} tokens/s · prompt ${s.promptTokens} tokens ` +
     `(${s.promptTokens - s.reused} read in ${s.prefillSeconds.toFixed(1)} s) · context ${s.contextUsed} / ${s.nCtx}${s.stopped ? ' · stopped' : ''}`;
-  const copy = div.querySelector('.foot .copy');
+  div.classList.remove('live');
+  const copy = div.querySelector('.foot .act');
   copy.hidden = !answer;
   copy.onclick = () => copyText(answer, copy);
   turn = null;
@@ -369,6 +388,13 @@ worker.onerror = (e) => { e.preventDefault(); workerFailed(e.message || 'the wor
 worker.onmessageerror = () => workerFailed('a message from the worker could not be read');
 
 // ---- wiring
+function showSettings(open) {
+  $('settingsPop').hidden = !open;
+  $('settingsBtn').setAttribute('aria-expanded', String(open));
+}
+$('settingsBtn').onclick = (e) => { e.stopPropagation(); showSettings($('settingsPop').hidden); };
+document.addEventListener('click', (e) => { if (!$('settingsPop').hidden && !e.target.closest('.settings-wrap')) showSettings(false); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') showSettings(false); });
 $('send').onclick = send;
 $('input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
 $('input').addEventListener('input', grow);
