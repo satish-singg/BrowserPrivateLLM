@@ -138,16 +138,15 @@ try:
         page.get_by_role("button", name="Download", exact=True).click()
         page.wait_for_function("() => document.getElementById('err').textContent.includes('HTTP 404')", timeout=20000)
         check(served == ["404"], "a permanent HTTP error (404) fails the download at once, without retries")
+        page.select_option("#nCtx", "4096")
         page.get_by_role("button", name="Download", exact=True).click()
-        page.get_by_role("button", name="Load", exact=True).wait_for(timeout=60000)
+        page.wait_for_function("() => document.getElementById('modelInfo').textContent.includes('loaded in')", timeout=60000)
         check(served[1:2] == [0] and len(served) >= 3 and served[2] == len(data) // 3,
               f"download resumed after being cut off (requests started at {served})")
         check("verified" in page.text_content("#storedRow"), "stored model verified by SHA-256")
 
-        # 2. load from storage and chat two turns
-        page.select_option("#nCtx", "4096")
-        page.get_by_role("button", name="Load", exact=True).click()
-        page.wait_for_function("() => document.getElementById('modelInfo').textContent.includes('loaded in')", timeout=60000)
+        # 2. the downloaded model is loaded at once; chat two turns
+        check("memory in this browser" in page.text_content("#modelInfo"), "a finished download is loaded at once")
         check("context 4096 tokens" in page.text_content("#modelInfo"), "the chosen context size is used")
         check("2 layers" in page.text_content("#modelInfo"), f"model loaded: {page.text_content('#modelInfo')}")
         page.select_option("#sampling", "greedy")
@@ -200,8 +199,8 @@ try:
         # 2c. Stop while the prompt is read: the message is withdrawn and given back; the next one works
         slow["on"] = True
         page.reload()
-        page.get_by_role("button", name="Load", exact=True).click()
         page.wait_for_function("() => document.getElementById('modelInfo').textContent.includes('loaded in')", timeout=60000)
+        check(True, "the stored model is loaded when the page opens")
         page.select_option("#sampling", "greedy")
         page.fill("#maxTokens", "16")
         page.set_input_files("#attach", notes)
@@ -219,8 +218,9 @@ try:
 
         # 3. reload: still stored; delete
         page.reload()
-        page.get_by_role("button", name="Load", exact=True).wait_for(timeout=30000)
+        page.wait_for_function("() => document.getElementById('modelInfo').textContent.includes('loaded in')", timeout=60000)
         check("verified" in page.text_content("#storedRow"), "the model is still stored after a reload")
+        page.click("#status")                       # the model panel, folded while a model is loaded
         page.get_by_role("button", name="Delete", exact=True).click()
         page.get_by_role("button", name="Download", exact=True).wait_for(timeout=30000)
         check(True, "deleted from the browser's storage")

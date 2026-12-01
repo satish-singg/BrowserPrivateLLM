@@ -1,5 +1,5 @@
 // main.mjs - the page: model setup and the chat view. All work happens in worker.mjs.
-import { QWEN3_SAMPLING, splitThinking, messageWithFiles, decodeAttachment, ATTACH_LIMITS } from './chat.mjs';
+import { QWEN3_SAMPLING, splitThinking, messageWithFiles, decodeAttachment, ATTACH_LIMITS, pickModel } from './chat.mjs';
 import { parseMarkdown, toDom } from './markdown.mjs';
 
 // The site's own address: Cloudflare's project address forwards to it (preview deployments do not).
@@ -18,6 +18,14 @@ const attached = [];              // { name, size, text } waiting to go with the
 const MiB = (b) => (b / 2 ** 20).toFixed(0);
 const KB = (b) => (b < 2 ** 20 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 2 ** 20).toFixed(1)} MiB`);
 let nextRid = 1;
+
+// The default model (the one loaded when the page opens) is remembered in this browser only.
+const PREF_KEY = 'bpl.defaultModel';
+const getPref = () => { try { return localStorage.getItem(PREF_KEY); } catch { return null; } };
+const setPref = (id) => { try { localStorage.setItem(PREF_KEY, id); } catch { /* storage unavailable: no default kept */ } };
+let autoLoadDone = false;           // the model is loaded automatically once, when the page opens
+let justDownloaded = null;          // a model whose download just finished, loaded next if none is loaded
+const loadStored = (m) => request('load', { from: 'opfs', id: m.id, nCtx: +$('nCtx').value }, m.name);
 
 const SUGGESTIONS = [
   ['Explain a concept', 'How does public-key encryption work? Explain it simply, with an example.'],
@@ -95,6 +103,9 @@ function renderStored() {
     if (m.quant) name.append(el('span', 'badge', m.quant));
     if (isLoaded) name.append(el('span', 'badge ok', 'loaded'));
     else if (m.verified) name.append(el('span', 'badge ok', 'stored'));
+    const nStored = storedModels.filter((x) => x.verified).length;
+    const isDefault = nStored > 1 && pickModel(storedModels, getPref())?.id === m.id;
+    if (isDefault) name.append(el('span', 'badge', 'default'));
     const meta = el('div', 'meta', m.verified ? 'Stored in this browser · verified' :
       m.size ? `${MiB(m.size)} of ${MiB(m.total)} MiB downloaded · can be resumed` : '');
     meta.hidden = !meta.textContent;
@@ -108,7 +119,7 @@ function renderStored() {
     b.type = 'button';
     if (m.verified) {
       b.textContent = 'Load';
-      b.onclick = () => { setError(); request('load', { from: 'opfs', id: m.id, nCtx: +$('nCtx').value }, m.name); };
+      b.onclick = () => { setError(); loadStored(m); };
       b.hidden = isLoaded;
     } else {
       b.textContent = m.size ? 'Resume download' : 'Download';
@@ -119,6 +130,12 @@ function renderStored() {
       };
     }
     actions.append(b);
+    if (m.verified && nStored > 1 && !isDefault) {
+      const d = el('button', '', 'Make default');
+      d.type = 'button'; d.title = 'Load this model automatically when the page opens';
+      d.onclick = () => { setPref(m.id); renderStored(); };
+      actions.append(d);
+    }
     if (m.size) {
       const d = el('button', 'danger', 'Delete');
       d.type = 'button'; d.title = 'Remove the stored file from this browser';
@@ -297,7 +314,7 @@ worker.onmessage = (e) => {
       $('progressBox').hidden = true; rate = null;
       $('modelInfo').textContent = `Loaded ${m.name}: ${m.hp.nLayer} layers, width ${m.hp.nEmbd}, vocabulary ${m.hp.nVocab}; loaded in ${m.seconds.toFixed(1)} s; ` +
         `context ${m.nCtx} tokens${m.nCtx < m.requestedCtx ? ` (the model's trained context; ${m.requestedCtx} was asked for)` : ''}; ` +
-        `${MiB(m.memoryMiB * 2 ** 20)} MiB of WebAssembly memory`;
+        `uses ${MiB(m.memoryMiB * 2 ** 20)} MiB of memory in this browser`;
       setupOpen = false;
       renderStored();
       $('input').focus();
@@ -320,10 +337,20 @@ worker.onmessage = (e) => {
       if (m.op === 'load' || m.op === 'download') { $('progressBox').hidden = !m.stopped; rate = null; setupOpen = true; }
       break;
   }
+  if (mine && m.type === 'downloaded') justDownloaded = m.id;
   if (mine && m.type === 'finished') {
     const failed = pending.failed;
     pending = null;
     if (m.op === 'download' && failed) request('stored');   // show how much is stored, to resume
+    else if (m.op === 'download' && !loaded && justDownloaded) {        // a finished download: start using it
+      const d = storedModels.find((x) => x.id === justDownloaded && x.verified);
+      justDownloaded = null;
+      if (d) loadStored(d);
+    } else if (m.op === 'stored' && !autoLoadDone) {                    // the page opened: load the default
+      autoLoadDone = true;
+      const d = !loaded && pickModel(storedModels, getPref());
+      if (d) loadStored(d);
+    }
   } else if (mine && m.type === 'error') pending.failed = true;
   refresh();
 };

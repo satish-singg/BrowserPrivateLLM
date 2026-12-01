@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { Sha256 } from '../../app/sha256.mjs';
 import { parseMarkdown } from '../../app/markdown.mjs';
-import { renderQwen3, partsText, sample, argmax, splitThinking, messageWithFiles, decodeAttachment, ATTACHMENT_NOTE } from '../../app/chat.mjs';
+import { renderQwen3, partsText, sample, argmax, splitThinking, messageWithFiles, decodeAttachment, ATTACHMENT_NOTE, pickModel } from '../../app/chat.mjs';
 
 const [py, llamaDir] = process.argv.slice(2);
 let failed = 0;
@@ -126,6 +126,14 @@ print(json.dumps(out))
   check(links[0].href === 'https://example.com' && links[1].href === null && md[6].inline.at(-1).v.endsWith('*not em*'),
         'http(s) links kept, other schemes dropped, escaped asterisks stay literal');
   check(md[7].open && md[7].text === 'still open', 'an unterminated fence (a streaming answer) is an open code block');
+}
+
+// ---- which stored model loads when the page opens
+{
+  const big = { id: 'q8', total: 610, verified: true }, small = { id: 'q4', total: 378, verified: true }, part = { id: 'x', total: 100, verified: false };
+  check(pickModel([], null) === null && pickModel([part], null) === null && pickModel([big, part], null) === big &&
+        pickModel([big, small], null) === small && pickModel([big, small], 'q8') === big && pickModel([big, small], 'gone') === small,
+        'the model loaded on opening: the only stored one, else the default, else the smallest (never a partial download)');
 }
 
 // ---- attachments

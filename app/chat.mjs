@@ -124,3 +124,11 @@ export function decodeAttachment(bytes) {
     return { error: 'is not valid UTF-8 text (save it as UTF-8 and attach it again)' };
   }
 }
+
+// The model to load when the page opens, from the stored models ({ id, total, verified }): the one the
+// user made the default if it is stored, otherwise the smallest stored one; null when none is stored.
+export function pickModel(stored, preferredId) {
+  const ok = stored.filter((m) => m.verified);
+  if (!ok.length) return null;
+  return ok.find((m) => m.id === preferredId) || ok.reduce((a, b) => (b.total < a.total ? b : a));
+}
