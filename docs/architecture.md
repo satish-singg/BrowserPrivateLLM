@@ -65,9 +65,16 @@ A task is a function over a range of items (output rows of one weight matrix, or
 - **Barrier.** The coordinator publishes the task (function, context, count, grain), sets `busy = T - 1`, increments a generation counter and notifies it. Each helper waits on the generation in a loop that re-checks it after every wake-up (after 4,096 plain loads first, as work often follows within microseconds), takes chunks, then decrements `busy`; the one that brings it to zero notifies. The coordinator takes chunks too, then waits on `busy` in one-second slices.
 - **Failure.** Every finished chunk moves a shared progress counter. The coordinator waits in slices of 100 ms; if `busy` has not reached zero and progress has not moved for the stall time (5 s), the task fails with `BPL_E_THREADS` and the pool drops to one thread; `engine.mjs` then terminates every helper (so none can return to a finished task) and runs the same evaluation again on one thread, which rewrites the same KV cache rows and gives the right logits. While the coordinator is inside an evaluation it cannot see a worker's error event, so the stall time is what bounds the pause.
 - **Start-up.** Tasks use threads 0..T-1, so the pool counts only the gap-free run of helpers 1..k that have entered their loop. `engine.mjs` waits until all have, until the next helper in line reports an error or exits (its run cannot grow), or for 10 s, then uses 1 + k threads and stops the other helpers.
-- **Thread count.** All cores on a 2-core device, otherwise `navigator.hardwareConcurrency` - 1 so the browser keeps a core, at most 8.
+- **Thread count.** Both cores on a 2-core device, otherwise `navigator.hardwareConcurrency` - 1 so the browser keeps a core, at most 4: decoding is limited by memory bandwidth, and on an 8-core machine 4 threads were as fast as 8 or faster for every model.
 - **Shared memory.** It needs cross-origin isolation (COOP and COEP). Browsers refuse to decode text from a view of shared memory, so `engine.mjs` copies the bytes first.
-- **Measuring.** `07_bench.sh --engine` reports prompt and decode tokens/s with 1, 2, 4, ... threads on every fetched model.
+- **Measuring.** `07_bench.sh --engine` reports prompt and decode tokens/s with 1, 2, 4, ... threads on every fetched model. On the JioPC (8 logical CPUs, Node.js), decode tokens/s:
+
+  | Model | 1 thread | 2 | 4 | 8 |
+  | --- | --- | --- | --- | --- |
+  | Qwen3-0.6B Q8_0 | 5.6 | 9.7 | 14.7 | 15.0 |
+  | Qwen3-0.6B Q4_K_M | 5.5 | 9.6 | 15.0 | 12.9 |
+  | SmolLM2-135M Q8_0 | 20.9 | 31.6 | 41.2 | 36.4 |
+  | SmolLM2-360M Q8_0 | 9.6 | 15.6 | 22.2 | 21.2 |
 
 ## Builds selected at run time
 

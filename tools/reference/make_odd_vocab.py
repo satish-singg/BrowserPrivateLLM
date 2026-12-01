@@ -5,9 +5,11 @@ StarCoder test vocabulary (split as smollm in llama.cpp, and already without tok
   * the token of the ASCII byte 0x01 is renamed to text outside the byte mapping, so 0x01 has no token and
     that ordinary token can never come out of encoding;
   * a merge repeating the first one, and a merge whose left part is that unreachable token, are appended.
+With --duplicate, the last token also takes the text of " the", so two tokens have one text: llama.cpp
+refuses that vocabulary, and the tokenizer must too.
 The tokenizer must take it as llama.cpp does (tests/tokenizer/odd_vocab.inp and .out hold llama.cpp's ids).
 
-  make_odd_vocab.py LLAMA_CPP_DIR OUT.gguf
+  make_odd_vocab.py LLAMA_CPP_DIR OUT.gguf [--duplicate]
 """
 import sys
 
@@ -23,6 +25,10 @@ merges = [bytes(f("tokenizer.ggml.merges").parts[i]).decode() for i in f("tokeni
 one = toks.index("ā")                       # the GPT-2 mapping's character for the byte 0x01
 toks[one] = "一odd"
 merges += [merges[0], "一odd x"]
+dup = None
+if "--duplicate" in sys.argv:                   # a vocabulary llama.cpp refuses: two tokens with one text
+    dup = toks.index("\u0120the")                # " the" in the GPT-2 mapping
+    toks[-1] = toks[dup]
 
 w = gguf.GGUFWriter(out, "starcoder2")
 w.add_name("odd-vocab-test")
@@ -37,4 +43,4 @@ w.write_header_to_file()
 w.write_kv_data_to_file()
 w.write_tensors_to_file()
 w.close()
-print(f"wrote {out}: {len(toks)} tokens, {len(merges)} merges (byte 0x01 without a token: token {one})")
+print(f"wrote {out}: {len(toks)} tokens, {len(merges)} merges (byte 0x01 without a token: token {one}{f"; ' the' twice: tokens {dup} and {len(toks) - 1}" if dup is not None else ""})")

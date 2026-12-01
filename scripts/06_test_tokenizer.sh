@@ -107,6 +107,10 @@ done
 "$PY" "$BPL_ROOT/tools/reference/make_odd_vocab.py" "$LLAMA_DIR" "$OUT/odd_vocab.gguf" > /dev/null
 vectors "$OUT/odd_vocab.vocab.bin" vocab "$LLAMA_DIR" "$OUT/odd_vocab.gguf"
 "$EXE" cases "$OUT/odd_vocab.vocab.bin" "$BPL_ROOT/tests/tokenizer/odd_vocab.inp" "$BPL_ROOT/tests/tokenizer/odd_vocab.out" "irregular vocabulary"
+# ... and with two tokens of one text, which llama.cpp refuses too
+"$PY" "$BPL_ROOT/tools/reference/make_odd_vocab.py" "$LLAMA_DIR" "$OUT/odd_vocab_dup.gguf" --duplicate > /dev/null
+vectors "$OUT/odd_vocab_dup.vocab.bin" vocab "$LLAMA_DIR" "$OUT/odd_vocab_dup.gguf"
+"$EXE" refuse "$OUT/odd_vocab_dup.vocab.bin" "same text"
 
 # 7. Fetched chat models on their own vocabulary
 ran=0

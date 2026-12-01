@@ -188,7 +188,9 @@ try:
         check(served == ["404"], "a permanent HTTP error (404) fails the download at once, without retries")
         page.select_option("#nCtx", "4096")
         page.get_by_role("button", name="Download", exact=True).click()
+        where = page.evaluate("document.getElementById('progressBox').closest('.card')?.dataset.id || null")
         page.wait_for_function("() => document.getElementById('modelInfo').textContent.includes('loaded in')", timeout=60000)
+        check(where == "tiny-qwen3", f"the download's progress is shown inside the model's own card ({where})")
         check(served[1:2] == [0] and len(served) >= 3 and served[2] == len(data) // 3,
               f"download resumed after being cut off (requests started at {served})")
         check("verified" in page.text_content("#storedRow"), "stored model verified by SHA-256")

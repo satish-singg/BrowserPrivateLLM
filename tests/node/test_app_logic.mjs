@@ -185,6 +185,11 @@ print(json.dumps([t.render(messages=m, add_generation_prompt=True, bos_token="<|
   const fence = m.split('\n')[3];
   check(m.startsWith(ATTACHMENT_NOTE) && fence === '`````' && m.includes('File: a b c.md\n`````\n' + evil + '\n`````\n\nWhat is in it?'),
         'a file with ``` and ```` inside is fenced by ````` and its name made one safe line');
+  {
+    let many;                     // 300,000 separate runs of backticks (600 KB), and one run of 7 among them
+    try { many = messageWithFiles('q', [{ name: 'x', text: '`a'.repeat(150000) + '\n```````\n' + 'a`'.repeat(150000) }]); } catch (e) { many = e; }
+    check(typeof many === 'string' && many.includes('\n````````\n'), `a file with 300,000 runs of backticks is fenced (one pass, no argument-count limit): ${typeof many === 'string' ? 'ok' : many}`);
+  }
   check(messageWithFiles('', [{ name: 'x', text: 'y' }]).endsWith('Summarise the attached file.') && messageWithFiles('q', []) === 'q',
         'an empty question asks for a summary; no files leave the question unchanged');
   const ok = decodeAttachment(new TextEncoder().encode('héllo ✓')), bad = decodeAttachment(new Uint8Array([0x68, 0xc3, 0x28]));

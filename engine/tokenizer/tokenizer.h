@@ -48,10 +48,11 @@ size_t bpl_tok_mem_bytes(const bpl_vocab_src *v);
 
 // Build the tokenizer in mem (8-byte aligned, at least bpl_tok_mem_bytes). The source arrays are not
 // referenced afterwards. The vocabulary is taken as llama.cpp takes it: an ordinary token outside the byte
-// mapping can never be produced (it is kept for decoding), a byte without a token gives no token, a merge
-// that can never apply is left out and a repeated one keeps its first rank. Returns BPL_OK, or BPL_E_VOCAB
-// for malformed offsets, a token type out of range, a merge that is not two parts, or more than 128 bytes
-// without a token (not a byte-level vocabulary); bpl_tok_init_error() then says which.
+// mapping can never be produced (it is kept for decoding), a byte without a token gives no token, a merge that can never apply is left out and a repeated
+// one keeps its first rank. UNKNOWN and UNUSED tokens are ordinary text here, as in llama.cpp's BPE. Returns
+// BPL_OK, or BPL_E_VOCAB for malformed offsets, a token type out of range, BYTE tokens (not implemented), two
+// tokens with the same text (llama.cpp refuses those too), a merge that is not two parts, or more than 128 bytes without a token (not a byte-level vocabulary);
+// bpl_tok_init_error() then says which.
 int bpl_tok_init(void *mem, size_t mem_bytes, const bpl_vocab_src *v, bpl_tok **out);
 // Why the last bpl_tok_init returned BPL_E_VOCAB (empty after a success). One thread at a time initialises.
 const char *bpl_tok_init_error(void);

@@ -97,7 +97,7 @@ export function parseInline(text) {
   const out = [];
   const s = String(text);
   let i = 0, buf = '';
-  const flush = () => { if (buf) { out.push(...emphasis(buf)); buf = ''; } };
+  const flush = () => { if (buf) { for (const n of emphasis(buf)) out.push(n); buf = ''; } };
   while (i < s.length) {
     if (s[i] === '\\' && i + 1 < s.length && /[\\`*_{}[\]()#+\-.!|~>]/.test(s[i + 1])) { buf += '\u0000' + s[i + 1]; i += 2; continue; }
     if (s[i] === '`') {

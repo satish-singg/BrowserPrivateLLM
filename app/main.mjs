@@ -35,9 +35,20 @@ const SUGGESTIONS = [
   ['Brainstorm', 'Give me five ideas for a weekend project with a Raspberry Pi.'],
 ];
 
+// The progress box sits inside the card of the model being downloaded or loaded (a file picked from the
+// computer has no card: then it sits below the list).
+const progressBox = document.getElementById('progressBox');
+let progressFor = null;
+function placeProgress() {
+  const card = progressFor && $('storedRow').querySelector(`.card[data-id="${CSS.escape(progressFor)}"]`);
+  if (card) { if (progressBox.parentNode !== card) card.append(progressBox); }
+  else if (progressBox.previousElementSibling !== $('storedRow')) $('storedRow').after(progressBox);
+}
+
 function request(type, fields = {}, label = '') {
   const rid = nextRid++;
   pending = { rid, op: type, label };
+  if (type === 'download' || type === 'load') { progressFor = fields.from === 'file' ? null : fields.id; placeProgress(); }
   worker.postMessage({ type, rid, ...fields });
   refresh();
   return rid;
@@ -82,7 +93,7 @@ function refresh() {
 }
 
 function progress(phase, done, total) {
-  $('progressBox').hidden = false;
+  progressBox.hidden = false;
   $('progress').value = total ? done / total : 0;
   $('progressFill').style.width = `${total ? (100 * done) / total : 0}%`;
   const now = performance.now();
@@ -99,11 +110,13 @@ function progress(phase, done, total) {
 
 function renderStored() {
   const list = $('storedRow');
+  list.after(progressBox);                         // out of the cards before they are rebuilt
   list.textContent = '';
   const biggest = Math.max(1, ...storedModels.map((m) => m.total));
   for (const m of storedModels) {
     const isLoaded = !!loaded && loaded.id === m.id;
     const card = el('div', 'card' + (isLoaded ? ' loaded' : ''));
+    card.dataset.id = m.id;
     const name = el('div', 'name', m.family || m.name);
     if (m.quant) name.append(el('span', 'badge', m.quant));
     if (isLoaded) name.append(el('span', 'badge ok', 'loaded'));
@@ -150,6 +163,7 @@ function renderStored() {
     card.append(name, actions, meta, size);
     list.append(card);
   }
+  placeProgress();
   refresh();
 }
 
@@ -284,10 +298,13 @@ function send() {
   const text = raw.trim();
   if ((!text && !attached.length) || !loaded || pending || readingFiles) return;
   setError();
+  // the message is built before anything is cleared, so a failure leaves the text and files where they were
+  let content;
+  try { content = messageWithFiles(text, attached); } catch (e) { setError(`could not prepare the message: ${e.message}`); return; }
   const files = attached.splice(0);
   $('input').value = ''; grow();
   renderChips();
-  const userMsg = { role: 'user', content: messageWithFiles(text, files) };
+  const userMsg = { role: 'user', content };
   messages.push(userMsg);
   const userDiv = addUser(text, files);
   const thinking = loaded.thinking && $('thinking').checked;
@@ -338,7 +355,7 @@ worker.onmessage = (e) => {
       const c = m.id && storedModels.find((x) => x.id === m.id);
       loaded = { id: m.id, name: m.name, short: c ? `${c.family || c.name}${c.quant ? ` ${c.quant.split(' ')[0]}` : ''}` : m.name.replace(/\.gguf$/i, ''), nCtx: m.nCtx,
         chat: m.chat, thinking: m.thinking, build: m.build, threads: m.threads };
-      $('progressBox').hidden = true; rate = null;
+      progressBox.hidden = true; rate = null;
       $('engineInfo').textContent = engineText(m.build, m.threads);
       $('modelInfo').textContent = `Loaded ${m.name}: ${m.hp.nLayer} layers, width ${m.hp.nEmbd}, vocabulary ${m.hp.nVocab}; loaded in ${m.seconds.toFixed(1)} s; ` +
         `context ${m.nCtx} tokens${m.nCtx < m.requestedCtx ? ` (the model's trained context; ${m.requestedCtx} was asked for)` : ''}; ` +
@@ -363,7 +380,7 @@ worker.onmessage = (e) => {
       if (!(m.stopped && m.op !== 'generate')) setError(m.message);
       else $('progressText').textContent = m.message.replace(/^./, (c) => c.toUpperCase()) + (m.op === 'download' ? '; it can be resumed' : '');
       if (m.op === 'generate' && isTurn) withdraw();
-      if (m.op === 'load' || m.op === 'download') { $('progressBox').hidden = !m.stopped; rate = null; setupOpen = true; }
+      if (m.op === 'load' || m.op === 'download') { progressBox.hidden = !m.stopped; rate = null; setupOpen = true; }
       break;
   }
   if (mine && m.type === 'downloaded') justDownloaded = m.id;

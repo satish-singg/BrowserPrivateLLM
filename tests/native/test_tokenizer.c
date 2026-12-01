@@ -7,6 +7,8 @@
 //                                                         .inp (ended by "\n__ggml_vocab_test__\n") encodes
 //                                                         (without special tokens) to the ids on the same
 //                                                         line of .out (" id id ...")
+//   test_tokenizer refuse VOCAB.bin REASON              bpl_tok_init refuses the vocabulary (BPL_E_VOCAB) and
+//                                                         its reason contains REASON
 // Exit code 0 only if every check passes.
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,18 +45,28 @@ static void *aligned(size_t n) {
 
 static double now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; }
 
-static bpl_tok *load_vocab(const char *path) {
+// the vocabulary arrays of a BPLV file (its bytes in *buf, *n)
+static void vocab_src(const char *path, bpl_vocab_src *vp, uint32_t *pre_out, unsigned char **buf, size_t *n_out) {
     size_t n; unsigned char *b = slurp(path, &n);
     reader r = {b, b + n, path};
     if (memcmp(take(&r, 4), "BPLV", 4) || u32_(&r) != 2) { fprintf(stderr, "%s: not a BPLV v2 file\n", path); exit(2); }
     bpl_vocab_src v;
     v.n_tokens = u32_(&r); v.n_merges = u32_(&r);
-    const uint32_t pre = u32_(&r);
+    *pre_out = u32_(&r);
     v.tok_off = aligned(4 * ((size_t) v.n_tokens + 1)); memcpy((void *) v.tok_off, take(&r, 4 * ((size_t) v.n_tokens + 1)), 4 * ((size_t) v.n_tokens + 1));
     v.tok_type = aligned(4 * (size_t) v.n_tokens); memcpy((void *) v.tok_type, take(&r, 4 * (size_t) v.n_tokens), 4 * (size_t) v.n_tokens);
     v.merge_off = aligned(4 * ((size_t) v.n_merges + 1)); memcpy((void *) v.merge_off, take(&r, 4 * ((size_t) v.n_merges + 1)), 4 * ((size_t) v.n_merges + 1));
     v.tok_text = take(&r, v.tok_off[v.n_tokens]);
     v.merge_text = take(&r, v.merge_off[v.n_merges]);
+    *vp = v; *buf = b; *n_out = n;
+}
+
+static bpl_tok *load_vocab(const char *path) {
+    bpl_vocab_src v;
+    uint32_t pre;
+    unsigned char *b;
+    size_t n;
+    vocab_src(path, &v, &pre, &b, &n);
     size_t mb = bpl_tok_mem_bytes(&v);
     if (!mb) { fprintf(stderr, "%s: malformed vocabulary\n", path); exit(1); }
     void *mem = aligned(mb);
@@ -202,10 +214,26 @@ static int run_cases(const char *vocab, const char *inp, const char *outp, const
     return cases && pass == cases ? 0 : 1;
 }
 
+static int run_refuse(const char *path, const char *reason) {
+    bpl_vocab_src v;
+    uint32_t pre;
+    unsigned char *b;
+    size_t n;
+    vocab_src(path, &v, &pre, &b, &n);
+    size_t mb = bpl_tok_mem_bytes(&v);
+    void *mem = aligned(mb ? mb : 8);
+    bpl_tok *t = NULL;
+    int rc = bpl_tok_init(mem, mb, &v, &t);
+    int ok = rc == BPL_E_VOCAB && !t && strstr(bpl_tok_init_error(), reason);
+    printf("%s  vocabulary %s refused: %d, \"%s\"\n", ok ? "PASS" : "FAIL", path, rc, bpl_tok_init_error());
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "fixture")) return run_fixture(argv[2], argv[3], argv[4]);
     if (argc == 3 && !strcmp(argv[1], "utf8")) return run_utf8(argv[2]);
     if (argc == 6 && !strcmp(argv[1], "cases")) return run_cases(argv[2], argv[3], argv[4], argv[5]);
+    if (argc == 4 && !strcmp(argv[1], "refuse")) return run_refuse(argv[2], argv[3]);
     fprintf(stderr, "usage: test_tokenizer fixture VOCAB.bin FIXTURE.bin LABEL | utf8 VECTORS.bin | cases VOCAB.bin CASES.inp CASES.out LABEL\n");
     return 2;
 }

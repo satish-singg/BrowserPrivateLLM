@@ -393,6 +393,9 @@ int bpl_tok_init(void *mem, size_t mem_bytes, const bpl_vocab_src *v, bpl_tok **
     for (u32 id = 0; id < v->n_tokens; id++) {
         i32 ty = v->tok_type[id];
         if (ty < BPL_TOK_NORMAL || ty > BPL_TOK_BYTE) return refuse("token type out of range at token", id);
+        // byte tokens (<0xHH>, the byte fallback of SentencePiece-style vocabularies) decode to their byte in
+        // llama.cpp; a byte-level BPE vocabulary has none, and this tokenizer does not implement them
+        if (ty == BPL_TOK_BYTE) return refuse("byte tokens (type 6, <0xHH>) are not supported, at token", id);
         t->type[id] = ty;
         const u8 *p = v->tok_text + v->tok_off[id];
         u32 n = v->tok_off[id + 1] - v->tok_off[id];
@@ -413,7 +416,9 @@ int bpl_tok_init(void *mem, size_t mem_bytes, const bpl_vocab_src *v, bpl_tok **
         }
         u32 rn = o - t->raw_off[id];
         t->raw_off[id + 1] = o;
-        if (!reachable || tok_lookup(t, t->raw + t->raw_off[id], rn, is_added_type(ty)) >= 0) continue;
+        if (!reachable) continue;
+        // two tokens with the same text: llama.cpp refuses such a vocabulary, and so does this tokenizer
+        if (tok_lookup(t, t->raw + t->raw_off[id], rn, is_added_type(ty)) >= 0) return refuse("two tokens have the same text; the second is token", id);
         u32 h = hash_bytes(t->raw + t->raw_off[id], rn, (u32) is_added_type(ty));
         u32 i = h & t->hash_mask;
         while (t->hash[i]) i = (i + 1) & t->hash_mask;

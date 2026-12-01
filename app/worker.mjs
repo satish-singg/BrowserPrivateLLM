@@ -19,8 +19,9 @@ const CONTEXTS = [2048, 4096, 8192, 16384];
 let nCtx = 8192;
 let engine = null, wasmModule = null, build = '', ctx = [], stopIds = [], chat = null;
 // Threads: the shared-memory build where the page is cross-origin isolated (which shared memory needs) and
-// the device has more than one core. All cores on a 2-core device, else one left for the browser itself,
-// at most 8; the helpers are nested workers (app/engine_thread.mjs).
+// the device has more than one core. Both cores on a 2-core device, else one left for the browser itself and
+// at most 4: decoding is limited by memory bandwidth, and on an 8-core machine 4 threads were as fast as 8 or
+// faster for every model (07_bench.sh --engine). The helpers are nested workers (app/engine_thread.mjs).
 let mtModule = null, threads = 1;
 const spawnHelper = (data) => {
   const w = new Worker(new URL('./engine_thread.mjs', import.meta.url), { type: 'module' });
@@ -48,7 +49,7 @@ async function init(post) {
     try {
       const bytes = await (await fetch(engineUrl('simd_mt'))).arrayBuffer();
       mtModule = await WebAssembly.compile(bytes);
-      threads = Math.min(8, cores <= 2 ? cores : cores - 1);
+      threads = cores <= 2 ? cores : Math.min(4, cores - 1);
     } catch { mtModule = null; threads = 1; }
   }
   post({ type: 'ready', build, threads });

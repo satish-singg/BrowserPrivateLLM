@@ -151,7 +151,11 @@ export function messageWithFiles(question, files) {
   if (!files.length) return question;
   const blocks = files.map((f) => {
     const name = String(f.name).replace(/[\r\n\t`]+/g, ' ').trim().slice(0, 200) || 'file';
-    const longest = Math.max(0, ...(f.text.match(/`+/g) || []).map((r) => r.length));
+    let longest = 0;                    // the longest run of backticks, in one pass (any number of runs)
+    for (let i = 0, run = 0; i < f.text.length; i++) {
+      run = f.text.charCodeAt(i) === 96 ? run + 1 : 0;
+      if (run > longest) longest = run;
+    }
     const fence = '`'.repeat(Math.max(3, longest + 1));
     return `File: ${name}\n${fence}\n${f.text.replace(/\s+$/, '')}\n${fence}`;
   });

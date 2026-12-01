@@ -58,23 +58,34 @@ const hp = await engine.loadModel(sourceOf(data), OPTS);
 const logits = engine.eval([1, 2, 3], 0, false);
 check(engine.model !== 0 && hp.nLayer > 0 && logits.length === hp.nVocab && logits.every(Number.isFinite),
       'then the same engine loads the model (no leaked tensor registrations) and evaluates it');
-// encoding in chunks (cut after a line break followed by other than whitespace) gives the ids of the
-// whole text: random text of words, digits, spaces, punctuation, line breaks and non-Latin letters
+// encoding in chunks (cut after a line break followed by other than whitespace, or before a space between
+// printable ASCII and an ASCII letter) gives the ids of the whole text: random text of words, digits,
+// spaces, punctuation, line breaks, combining marks and non-Latin letters
 {
   engine.initTokenizer();
   let seed = 7; const rnd = (n) => { seed = (seed * 1103515245 + 12345) >>> 0; return seed % n; };
-  const bits = ['the', ' cat', '  ', '\n', '\n\n', ' \n', '123', '4', '!', '?\n', 'é', 'नमस्ते', ' x', '\t', "'s", 'ab12cd', '<|im_start|>'];
-  let ok = true;
-  for (let t = 0; t < 20 && ok; t++) {
+  const bits = ['the', ' cat', '  ', '\n', '\n\n', ' \n', '123', '4', '!', '?\n', 'é', 'e\u0301', 'नमस्ते', ' x', '\t', "'s", " 's",
+    'ab12cd', '<|im_start|>', 'A.', ' Paris', ',', '9 ', ' \u00a0b', '\u3000z', 'x\u00a0 y'];
+  let ok = true, cuts = 0;
+  const real = engine.encodeBytes.bind(engine);
+  for (let t = 0; t < 30 && ok; t++) {
     let text = '';
     for (let i = 0; i < 400; i++) text += bits[rnd(bits.length)];
-    const whole = engine.encode(text, true, 1 << 30);
+    const whole = engine.encode(text, true, 1 << 30, 1 << 30);
     for (const chunk of [7, 64, 300]) {
-      const parts = engine.encode(text, true, chunk);
+      engine.encodeBytes = (b, ps) => { cuts++; return real(b, ps); };
+      const parts = engine.encode(text, true, chunk, 1 << 30);     // safe places only (no forced cut)
+      engine.encodeBytes = real;
       if (parts.length !== whole.length || parts.some((v, i) => v !== whole[i])) { ok = false; console.log(`  differs with chunks of ${chunk} bytes`); break; }
     }
   }
-  check(ok, 'encoding in chunks gives exactly the ids of encoding the whole text (20 random texts, chunks of 7, 64 and 300 bytes)');
+  check(ok && cuts > 300, `encoding in chunks gives exactly the ids of encoding the whole text (30 random texts, chunks of 7, 64 and 300 bytes; ${cuts} tokenizer calls)`);
+  // a run with no safe place is still cut at the limit, at a character boundary
+  let biggest = 0, n = 0;
+  engine.encodeBytes = (b, ps) => { biggest = Math.max(biggest, b.length); n++; return real(b, ps); };
+  const ids = engine.encode('é'.repeat(3000), true, 64, 256);
+  engine.encodeBytes = real;
+  check(biggest <= 256 && n >= 23 && ids.length > 0, `a 6,000-byte run without a safe place is encoded in ${n} pieces of at most ${biggest} bytes`);
 }
 let again = null;
 try { await engine.loadModel(sourceOf(data), OPTS); } catch (e) { again = e; }

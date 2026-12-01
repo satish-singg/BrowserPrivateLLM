@@ -1,10 +1,13 @@
 // test_tokenizer_wasm.mjs - the tokenizer as WebAssembly (build/tokenizer.wasm) on a fixture: every case
-// must encode to the oracle's ids and decode, streamed token by token, to the NFC text.
+// must encode to the oracle's ids and decode, streamed token by token, to the NFC text. Then all the
+// fixture's texts joined by line breaks are encoded whole and in pieces cut where app/engine.mjs cuts long
+// text (encodeCuts, 1 KiB pieces): the ids must be identical.
 //   node tests/node/test_tokenizer_wasm.mjs VOCAB.bin FIXTURE.bin LABEL
 // Inputs from tools/reference/tok_vectors.py (scripts/06_test_tokenizer.sh writes them into build/tok/).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { encodeCuts } from '../../app/engine.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const [vocabPath, fixPath, label] = process.argv.slice(2);
@@ -61,8 +64,10 @@ const rd = () => { const x = f.getUint32(o, true); o += 4; return x; };
 const blob = () => { const n = rd(); const b = fb.subarray(o, o + n); o += n; return b; };
 const mark = top;
 let pass = 0, decodeFail = 0, shown = 0, bytes = 0, tEnc = 0;
+const corpus = [];
 for (let c = 0; c < cases; c++) {
   const ps = rd(), name = blob().toString(), text = blob();
+  corpus.push(text);
   const ni = rd(); const want = new Int32Array(fb.buffer.slice(fb.byteOffset + o, fb.byteOffset + o + 4 * ni)); o += 4 * ni;
   const nfc = blob();
   top = mark;
@@ -89,4 +94,39 @@ for (let c = 0; c < cases; c++) {
   if (w !== nfc.length || !Buffer.from(u8().subarray(out, out + w)).equals(nfc)) { if (decodeFail++ < 4) console.log(`  DECODE MISMATCH ${name}`); }
 }
 console.log(`tokenizer fixture ${label} (WebAssembly): ${pass} / ${cases} cases${decodeFail ? `, ${decodeFail} decode failures` : ', every decode gives the NFC text back'}; encode ${(bytes / tEnc / 1e3).toFixed(1)} MB/s`);
-process.exit(pass === cases && !decodeFail ? 0 : 1);
+
+// ---- encoding in pieces, as app/engine.mjs does for long text, gives the ids of the whole text
+let atNewline = true, atSpace = true;
+{
+  top = mark;
+  const bp = alloc(4), lp = alloc(4);
+  for (let id = 0; id < nTok; id++) {
+    const ty = ex.bpl_tok_type(tok, id);
+    if ((ty !== 3 && ty !== 4) || ex.bpl_tok_token_bytes(tok, id, bp, lp)) continue;
+    const p = dv().getUint32(bp, true), n = dv().getUint32(lp, true), u8 = new Uint8Array(mem.buffer, p, n);
+    if (u8.includes(0x0a)) atNewline = false;
+    if (u8.includes(0x20)) atSpace = false;
+  }
+}
+const encodeAll = (b) => {
+  top = mark;
+  const pText = put(b), sb = ex.bpl_tok_scratch_bytes(b.length), cap = ex.bpl_tok_max_ids(b.length);
+  const pScratch = alloc(sb), pIds = alloc(4 * cap), pN = alloc(4);
+  if (ex.bpl_tok_encode(tok, pText, b.length, 0, pIds, cap, pN, pScratch, sb) !== 0) throw new Error('encoding the joined texts failed');
+  return Array.from(new Int32Array(mem.buffer, pIds, dv().getUint32(pN, true)));
+};
+const joined = Buffer.concat(corpus.flatMap((t) => [t, Buffer.from('\n')]));
+const whole = encodeAll(joined);
+let same = true;
+// both kinds of cut, then before spaces alone (so that kind is exercised on its own)
+for (const [nl, sp, what] of [[atNewline, atSpace, 'after line breaks and before spaces'], [false, atSpace, 'before spaces only']]) {
+  if (!nl && !sp) continue;
+  const parts = [];
+  let s0 = 0;
+  const cuts = encodeCuts(joined, 1024, 1 << 30, nl, sp);
+  for (const e of cuts) { for (const id of encodeAll(joined.subarray(s0, e))) parts.push(id); s0 = e; }
+  const ok = parts.length === whole.length && parts.every((x, i) => x === whole[i]);
+  same &&= ok;
+  console.log(`encoding in pieces ${label} (WebAssembly): ${ok ? 'identical' : 'DIFFERENT'} ids for ${joined.length} bytes in ${cuts.length} pieces cut ${what}`);
+}
+process.exit(pass === cases && !decodeFail && same ? 0 : 1);
