@@ -92,8 +92,9 @@ function renderStored() {
     if (m.quant) name.append(el('span', 'badge', m.quant));
     if (isLoaded) name.append(el('span', 'badge ok', 'loaded'));
     else if (m.verified) name.append(el('span', 'badge ok', 'stored'));
-    const meta = el('div', 'meta', m.verified ? ['Stored in this browser, verified', m.note].filter(Boolean).join(' · ') :
-      m.size ? `${MiB(m.size)} of ${MiB(m.total)} MiB downloaded · can be resumed` : ['Download from Hugging Face', m.note].filter(Boolean).join(' · '));
+    const meta = el('div', 'meta', m.verified ? 'Stored in this browser · verified' :
+      m.size ? `${MiB(m.size)} of ${MiB(m.total)} MiB downloaded · can be resumed` : '');
+    meta.hidden = !meta.textContent;
     const size = el('div', 'size');
     const track = el('div', 'track'), fill = el('div', 'fill' + (m.verified ? ' stored' : ''));
     fill.style.width = `${(100 * m.total) / biggest}%`;

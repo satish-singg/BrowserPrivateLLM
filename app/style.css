@@ -44,8 +44,12 @@ svg { width: 18px; height: 18px; flex: none; }
 .status.busy .dot { background: #d79b2b; animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
 .top-actions { display: flex; gap: 6px; align-items: center; }
-.icon-link { color: var(--muted); padding: 7px 9px; border-radius: 10px; display: inline-flex; }
-.icon-link:hover { color: #0a66c2; background: var(--surface-2); }
+.profile-link { display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px 6px 9px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); text-decoration: none; font-size: 13.5px; font-weight: 600; white-space: nowrap; transition: border-color .15s, color .15s; }
+.profile-link svg { width: 17px; height: 17px; color: #0a66c2; }
+.profile-link:hover { border-color: #0a66c2; color: #0a66c2; }
+@media (prefers-color-scheme: dark) { .profile-link svg { color: #70b5f9; } .profile-link:hover { border-color: #70b5f9; color: #70b5f9; } }
+#newChat { white-space: nowrap; }
+@media (max-width: 640px) { .profile-link span, #newChat span { display: none; } .profile-link { padding: 7px; } #newChat { padding: 7px; } }
 
 main { max-width: 880px; margin: 0 auto; padding: 20px 16px 200px; }
 
@@ -82,11 +86,6 @@ main { max-width: 880px; margin: 0 auto; padding: 20px 16px 200px; }
 .err { color: var(--danger); font-size: 13.5px; margin: 0 0 8px; padding: 8px 12px; border-radius: 12px; background: color-mix(in srgb, var(--danger) 9%, var(--surface)); border: 1px solid color-mix(in srgb, var(--danger) 25%, var(--line)); }
 .err:empty { display: none; }
 .engine { margin-top: 12px; font-size: 12px; color: var(--faint); }
-.credits { margin-top: 4px; font-size: 12px; color: var(--faint); }
-.credits a { color: var(--muted); }
-.credits.author { margin-top: 10px; font-size: 13px; color: var(--muted); }
-.credits.author a { color: var(--accent); font-weight: 600; text-decoration: none; }
-.credits.author a:hover { text-decoration: underline; }
 @media (max-width: 640px) { .options { grid-template-columns: 1fr; } .card { grid-template-columns: 1fr; } .card .actions { grid-row: auto; grid-column: 1; order: 1; } .brand span { display: none; } .suggestions { grid-template-columns: 1fr; } }
 
 /* empty state */

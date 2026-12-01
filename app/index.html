@@ -34,11 +34,12 @@
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
     </button>
     <div class="top-actions">
-      <a class="ghost icon-link" href="https://www.linkedin.com/in/satishsing" target="_blank" rel="noopener noreferrer" title="Built by Satish Kumar Singh (LinkedIn)" aria-label="Satish Kumar Singh on LinkedIn">
+      <a class="profile-link" href="https://www.linkedin.com/in/satishsing" target="_blank" rel="noopener noreferrer" title="Satish Kumar Singh on LinkedIn">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.45 20.45h-3.56v-5.57c0-1.33-.02-3.04-1.85-3.04-1.85 0-2.14 1.45-2.14 2.94v5.67H9.34V9h3.42v1.56h.05c.48-.9 1.64-1.85 3.37-1.85 3.6 0 4.27 2.37 4.27 5.46v6.28zM5.34 7.43a2.06 2.06 0 1 1 0-4.13 2.06 2.06 0 0 1 0 4.13zM7.12 20.45H3.56V9h3.56v11.45zM22.22 0H1.77C.79 0 0 .77 0 1.73v20.54C0 23.23.79 24 1.77 24h20.45c.98 0 1.78-.77 1.78-1.73V1.73C24 .77 23.2 0 22.22 0z"/></svg>
+        <span>Satish Kumar Singh</span>
       </a>
       <button id="newChat" class="ghost" type="button" title="Start a new conversation">
-        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.8" fill="none"/></svg>New chat
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.8" fill="none"/></svg><span>New chat</span>
       </button>
     </div>
   </div>
@@ -49,7 +50,7 @@
     <div class="setup-head">
       <div>
         <h1>Run an open model in this browser</h1>
-        <p class="lead">Pick a model. It downloads once, is checked against its published SHA-256, and stays in this browser. Then everything runs on this computer: nothing you type or attach is sent anywhere.</p>
+        <p class="lead">Pick a model. It downloads once and stays in this browser. Then everything runs on this computer: nothing you type or attach is sent anywhere.</p>
       </div>
       <button class="ghost close" id="closeSetup" type="button" title="Back to the chat" hidden>&times;</button>
     </div>
@@ -80,9 +81,7 @@
     </div>
 
     <div class="model-info" id="modelInfo"></div>
-    <div class="engine"><span id="engineInfo">Starting the engine…</span> · Works best in a desktop browser (Chrome, Edge, Firefox) with about 2 GB of free memory.</div>
-    <div class="credits author">Built by <a href="https://www.linkedin.com/in/satishsing" target="_blank" rel="noopener noreferrer">Satish Kumar Singh</a> (LinkedIn)</div>
-    <div class="credits">Models: <a href="https://huggingface.co/Qwen" target="_blank" rel="noopener noreferrer">Qwen3</a> by the Qwen team (Apache-2.0), GGUF files by <a href="https://huggingface.co/unsloth/Qwen3-0.6B-GGUF" target="_blank" rel="noopener noreferrer">Unsloth</a>, downloaded from Hugging Face. Engine written from scratch in C and compiled to WebAssembly · <a href="https://github.com/satish-singg/BrowserPrivateLLM" target="_blank" rel="noopener noreferrer">Source on GitHub</a></div>
+    <div class="engine" hidden><span id="engineInfo">Starting the engine…</span></div>
   </section>
 
   <section class="empty" id="empty" hidden>
