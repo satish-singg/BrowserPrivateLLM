@@ -374,6 +374,12 @@ document.addEventListener('drop', (e) => {
   if (e.dataTransfer.files.length) attachFiles([...e.dataTransfer.files]);
 });
 
+// Opening a GGUF file from this computer is offered only when the app runs on this computer (the local
+// server, 09_serve_app.sh), for trying other files; the public site offers its pinned, verified models.
+const LOCAL = ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+$('fileField').hidden = !LOCAL;
+document.querySelector('.options').classList.toggle('single', !LOCAL);
+
 // Devices that report 4 GB of memory or less start with the smallest context.
 if (navigator.deviceMemory && navigator.deviceMemory <= 4) $('nCtx').value = '4096';
 

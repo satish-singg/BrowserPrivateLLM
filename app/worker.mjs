@@ -34,7 +34,13 @@ async function init(post) {
   post({ type: 'ready', build });
 }
 
-const opfsDir = () => navigator.storage.getDirectory();
+// The browser's private storage (OPFS). It needs a secure page (https, or this computer) and a browser that
+// offers it to workers (current Chrome, Edge, Firefox and Safari; not some private-browsing modes).
+const opfsDir = () => {
+  if (!self.isSecureContext || !navigator.storage?.getDirectory)
+    throw new Error('This browser does not offer private storage for the model here. Open the https:// address in a current Chrome, Edge, Firefox or Safari window (not a private window).');
+  return navigator.storage.getDirectory();
+};
 const catalog = (id) => {
   const m = MODELS.find((x) => x.id === id);
   if (!m) throw new Error(`unknown model ${id}`);

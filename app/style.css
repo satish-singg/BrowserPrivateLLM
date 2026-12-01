@@ -70,6 +70,7 @@ main { max-width: 880px; margin: 0 auto; padding: 20px 16px 200px; }
 .bar { height: 8px; background: var(--surface-2); border-radius: 4px; overflow: hidden; }
 #progressFill { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
 .options { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.options.single { grid-template-columns: minmax(0, 420px); }
 .field { display: flex; flex-direction: column; gap: 6px; font-size: 13.5px; }
 .field span { font-weight: 600; }
 .field small { color: var(--muted); font-size: 12.5px; }
