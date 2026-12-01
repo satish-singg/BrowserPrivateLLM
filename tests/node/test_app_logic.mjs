@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { Sha256 } from '../../app/sha256.mjs';
 import { parseMarkdown } from '../../app/markdown.mjs';
-import { renderQwen3, partsText, sample, argmax, splitThinking, messageWithFiles, decodeAttachment, ATTACHMENT_NOTE, pickModel } from '../../app/chat.mjs';
+import { renderQwen3, partsText, sample, argmax, splitThinking, messageWithFiles, decodeAttachment, ATTACHMENT_NOTE, pickModel, seededRandom } from '../../app/chat.mjs';
 
 const [py, llamaDir] = process.argv.slice(2);
 let failed = 0;
@@ -149,6 +149,17 @@ print(json.dumps(out))
   const nul = decodeAttachment(new Uint8Array(9000).fill(65).map((v, i) => (i === 8500 ? 0 : v)));
   check(ok.text === 'héllo ✓' && bad.error?.includes('UTF-8') && nul.error?.includes('not a text file'),
         'attachments: strict UTF-8 (invalid bytes refused, not replaced) and a NUL anywhere refused');
+}
+
+{
+  // seeded sampling: the same seed repeats the same draws; draws stay in [0, 1); seeds differ
+  const draws = (seed) => { const r = seededRandom(seed); return Array.from({ length: 1000 }, () => r()); };
+  const a = draws(7), b = draws(7), c = draws(8);
+  const logits = new Float32Array(50).map((_, i) => Math.sin(i));
+  const pickN = (seed) => { const r = seededRandom(seed); return Array.from({ length: 40 }, () => sample(logits, { temperature: 1.5, topK: 50, topP: 1 }, r)); };
+  check(a.every((x, i) => x === b[i]) && a.some((x, i) => x !== c[i]) && a.every((x) => x >= 0 && x < 1) &&
+        JSON.stringify(pickN(3)) === JSON.stringify(pickN(3)),
+        'seeded sampling: the same seed gives the same draws and the same tokens');
 }
 
 console.log(failed ? `test_app_logic: ${failed} check(s) FAILED` : 'test_app_logic: all checks passed');

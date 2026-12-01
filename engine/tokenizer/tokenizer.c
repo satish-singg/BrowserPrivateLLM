@@ -33,7 +33,7 @@ static int mem_eq(const u8 *a, const u8 *b, size_t n) {
     return 1;
 }
 
-static size_t align8(size_t x) { return (x + 7) & ~(size_t) 7; }
+static u64 align8u(u64 x) { return (x + 7) & ~(u64) 7; }
 
 static u32 pow2_at_least(u64 x) {
     u32 c = 16;
@@ -292,28 +292,50 @@ static int plan(const bpl_vocab_src *v, layout *L) {
     }
     for (u32 i = 0; i < v->n_merges; i++)
         if (v->merge_off[i + 1] < v->merge_off[i]) return 0;
-    if (v->tok_off[v->n_tokens] && !v->tok_text) return 0;
-    if (v->n_merges && v->merge_off[v->n_merges] && !v->merge_text) return 0;
-    size_t n = v->n_tokens, o = align8(sizeof(bpl_tok));
+    // the token and merge texts are read through these pointers, even when every entry is empty
+    if (!v->tok_text || (v->n_merges && !v->merge_text)) return 0;
+    // the sizes are added up in 64 bits (each term is far below 2^40) and must then fit this target's size_t
+    u64 n = v->n_tokens, o = align8u(sizeof(bpl_tok)), at[9];
     L->maxlen = maxlen;
-    L->hcap = pow2_at_least(2 * (u64) n);
+    L->hcap = pow2_at_least(2 * n);
     L->mcap = pow2_at_least(2 * (u64) v->n_merges);
-    L->raw = o;      o = align8(o + v->tok_off[n]);
-    L->raw_off = o;  o = align8(o + 4 * (n + 1));
-    L->type = o;     o = align8(o + 4 * n);
-    L->hash = o;     o = align8(o + 4 * (size_t) L->hcap);
-    L->mkey = o;     o = align8(o + 8 * (size_t) L->mcap);
-    L->mrank = o;    o = align8(o + 4 * (size_t) L->mcap);
-    L->mid = o;      o = align8(o + 4 * (size_t) L->mcap);
-    L->added = o;    o = align8(o + 4 * n);
-    L->tmp = o;      o = align8(o + 2 * (size_t) maxlen + 16);
-    L->total = o;
+    at[0] = o; o = align8u(o + v->tok_off[n]);
+    at[1] = o; o = align8u(o + 4 * (n + 1));
+    at[2] = o; o = align8u(o + 4 * n);
+    at[3] = o; o = align8u(o + 4 * (u64) L->hcap);
+    at[4] = o; o = align8u(o + 8 * (u64) L->mcap);
+    at[5] = o; o = align8u(o + 4 * (u64) L->mcap);
+    at[6] = o; o = align8u(o + 4 * (u64) L->mcap);
+    at[7] = o; o = align8u(o + 4 * n);
+    at[8] = o; o = align8u(o + 2 * (u64) maxlen + 16);
+    if (o > (u64) (size_t) -1) return 0;
+    L->raw = (size_t) at[0]; L->raw_off = (size_t) at[1]; L->type = (size_t) at[2]; L->hash = (size_t) at[3];
+    L->mkey = (size_t) at[4]; L->mrank = (size_t) at[5]; L->mid = (size_t) at[6]; L->added = (size_t) at[7];
+    L->tmp = (size_t) at[8]; L->total = (size_t) o;
     return 1;
 }
 
 size_t bpl_tok_mem_bytes(const bpl_vocab_src *v) {
     layout L;
     return plan(v, &L) ? L.total : 0;
+}
+
+// order of the matchable added tokens: by first byte, then longest first, then by id (a total order)
+static int added_before(const bpl_tok *t, i32 x, i32 y) {
+    u8 fx = t->raw[t->raw_off[x]], fy = t->raw[t->raw_off[y]];
+    u32 lx = t->raw_off[x + 1] - t->raw_off[x], ly = t->raw_off[y + 1] - t->raw_off[y];
+    return fx != fy ? fx < fy : lx != ly ? lx > ly : x < y;
+}
+
+static void sift_added(const bpl_tok *t, i32 *a, u32 i, u32 n) {    // max-heap on added_before
+    for (;;) {
+        u32 c = 2 * i + 1;
+        if (c >= n) return;
+        if (c + 1 < n && added_before(t, a[c], a[c + 1])) c++;
+        if (!added_before(t, a[i], a[c])) return;
+        i32 x = a[i]; a[i] = a[c]; a[c] = x;
+        i = c;
+    }
 }
 
 static int is_pad_placeholder(const u8 *p, u32 n, u32 id) {
@@ -379,17 +401,12 @@ int bpl_tok_init(void *mem, size_t mem_bytes, const bpl_vocab_src *v, bpl_tok **
         u32 n = t->raw_off[id + 1] - t->raw_off[id];
         if (is_added_type(t->type[id]) && n > 0 && !is_pad_placeholder(t->raw + t->raw_off[id], n, id)) t->added[na++] = (i32) id;
     }
-    for (u32 i = 1; i < na; i++) {   // insertion sort by (first byte, length descending, id)
-        i32 x = t->added[i];
-        u8 fx = t->raw[t->raw_off[x]]; u32 lx = t->raw_off[x + 1] - t->raw_off[x];
-        u32 j = i;
-        while (j > 0) {
-            i32 y = t->added[j - 1];
-            u8 fy = t->raw[t->raw_off[y]]; u32 ly = t->raw_off[y + 1] - t->raw_off[y];
-            if (fy < fx || (fy == fx && (ly > lx || (ly == lx && y < x)))) break;
-            t->added[j] = y; j--;
-        }
-        t->added[j] = x;
+    // heap sort by (first byte, length descending, id): n log n even for a vocabulary of many added tokens
+    for (u32 i = na / 2; i-- > 0;) sift_added(t, t->added, i, na);
+    for (u32 end = na; end > 1;) {
+        end--;
+        i32 x = t->added[0]; t->added[0] = t->added[end]; t->added[end] = x;
+        sift_added(t, t->added, 0, end);
     }
     t->n_added = na;
     for (u32 b = 0, i = 0; b <= 256; b++) {

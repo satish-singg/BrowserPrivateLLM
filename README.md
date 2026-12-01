@@ -25,7 +25,7 @@ The phases are in [docs/roadmap.md](docs/roadmap.md).
 
 ## Quick start
 
-Needs Python 3. `00_setup.sh` installs the pinned Zig and, when the machine has no Node.js 18 or newer, Node.js 22 LTS into `.tools/node/` (verified against nodejs.org's published SHA-256). Works on Linux and macOS laptops, rented machines, Kaggle and Colab; nothing needs sudo.
+Needs Python 3. `00_setup.sh` installs the pinned Zig and, when the machine has no Node.js 22 or newer, Node.js 22 LTS into `.tools/node/` (verified against nodejs.org's published SHA-256). Works on Linux and macOS laptops, rented machines, Kaggle and Colab; nothing needs sudo.
 
 ```bash
 git clone https://github.com/satish-singg/BrowserPrivateLLM.git
@@ -87,7 +87,7 @@ BrowserPrivateLLM/
 
 | Script | What it does |
 | --- | --- |
-| `00_setup.sh` | Installs the pinned Zig inside the project, and Node.js 22 LTS into `.tools/node/` if no Node.js 18+ is present |
+| `00_setup.sh` | Installs the pinned Zig inside the project, and Node.js 22 LTS into `.tools/node/` if no Node.js 22+ is present |
 | `01_fetch_models.sh` | Downloads the enabled entries of `config/models.json` with HTTP Range resumption; verifies size and SHA-256; `--only ID,...` and `--include-disabled` |
 | `02_build_reference.sh` | Fetches llama.cpp at the pinned commit, builds `bpl_reference` (system compiler or Zig), runs the tiny-model check, then produces `reference/` for each model; `--models ID,...`, `--threads N`, `--tiny-only` |
 | `03_build_engine.sh` | Builds the five WebAssembly kernel variants, `tokenizer.wasm` and the whole engine (`engine_scalar.wasm`, `engine_simd.wasm`) into `build/`, with the exact compiler command next to each file; rebuilds only when sources, flags or the compiler change |

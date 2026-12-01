@@ -4,8 +4,11 @@
 # it has been fetched and its reference run is done.
 #   * GGUF reader: every key, array and tensor identical to inventory.json; the tiny files also fuzzed
 #     (every header prefix and truncation, 20,000 corrupted headers) with undefined-behaviour traps on;
-#   * runtime robustness on the tiny model: hostile metadata, a context above the trained one, a non-finite
+#   * runtime robustness on the tiny model: hostile metadata, a context above the trained one, formats the
+#     runtime does not implement (another architecture, F16 vectors, Q4_0 and IQ matrices), a non-finite
 #     weight, stale and invalid handles;
+#   * engine load lifecycle on the tiny models (app/engine.mjs, both WebAssembly builds): loads that fail at
+#     any stage leave the engine as before and leak nothing, then the same engine loads and evaluates;
 #   * layer-local: every engine sub-layer on llama.cpp's own input, per prompt (the strict check);
 #   * the same runs on the WebAssembly engine (app/engine.mjs in Node): the scalar build bit-identical to
 #     the native engine, the SIMD build layer-local and whole-model within the gates;
@@ -105,6 +108,10 @@ for entry in "${MODELS[@]}"; do
   fi
   if [[ "$mid" == tiny-* ]]; then
     step "$mid/robust" "runtime robustness" "$gguf" -- "$OUT/test_qwen3" robust "$gguf"
+    for b in scalar simd; do
+      step "$mid/lifecycle_$b" "engine load lifecycle ($b)" "$gguf" "$BPL_BUILD/engine_$b.wasm" "$BPL_ROOT/app/engine.mjs" "$BPL_ROOT/tests/node/test_engine_lifecycle.mjs" -- \
+        node "$BPL_ROOT/tests/node/test_engine_lifecycle.mjs" "$BPL_BUILD/engine_$b.wasm" "$gguf"
+    done
   fi
   if ! reason="$("$OUT/test_qwen3" check "$gguf")"; then
     echo "  runtime: not supported yet ($reason); skipped"; continue

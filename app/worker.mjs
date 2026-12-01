@@ -12,7 +12,7 @@
 import { Engine } from './engine.mjs';
 import { MODELS } from './models.mjs';
 import { Sha256 } from './sha256.mjs';
-import { renderQwen3, sample } from './chat.mjs';
+import { renderQwen3, sample, seededRandom } from './chat.mjs';
 
 const CONTEXTS = [2048, 4096, 8192, 16384];
 let nCtx = 8192;
@@ -66,7 +66,7 @@ function pause(ms) {
 // "bytes START-END/TOTAL" -> { start, total }, or null when absent or unreadable
 function contentRange(res) {
   const m = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(res.headers.get('Content-Range') || '');
-  return m ? { start: +m[1], total: m[3] === '*' ? null : +m[3] } : null;
+  return m ? { start: +m[1], end: +m[2], total: m[3] === '*' ? null : +m[3] } : null;
 }
 
 // Download into OPFS, resuming from what is already stored, then verify the SHA-256 of the whole file.
@@ -95,9 +95,10 @@ async function download(post, id) {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         if (have && res.status !== 206) { if (res.body) await res.body.cancel(); h.truncate(0); have = 0; continue; }   // no resume: start over
         if (res.status === 206) {
-          // when the range is visible (it may be hidden by CORS), it must start where the file ends
+          // when the range is visible (it may be hidden by CORS), it must be the rest of the file asked for:
+          // from where the stored part ends to the model's last byte, of a file of the model's size
           const cr = contentRange(res);
-          if (cr && (cr.start !== have || (cr.total !== null && cr.total !== m.size))) {
+          if (cr && (cr.start !== have || cr.end !== m.size - 1 || (cr.total !== null && cr.total !== m.size))) {
             await res.body.cancel();
             h.truncate(0); have = 0;
             continue;
@@ -179,7 +180,10 @@ async function load(post, msg) {
     const e = await Engine.create(wasmModule);     // a fresh instance: memory from any earlier model is released
     const t0 = performance.now();
     let next = 0;
-    const hp = await e.loadModel(source, { nCtx: want, nBatch: 64, kvF16: true, policy: 0 }, async (done, total) => {
+    // a memory budget where the browser tells the device's memory (Chrome, Edge: in GB, at most 8): half of it,
+    // so the tab leaves room for the system; elsewhere only the 4 GiB a tab can address limits it
+    const maxBytes = navigator.deviceMemory > 0 ? navigator.deviceMemory * 2 ** 30 / 2 : 0;
+    const hp = await e.loadModel(source, { nCtx: want, nBatch: 64, kvF16: true, policy: 0, maxBytes }, async (done, total) => {
       post({ type: 'progress', phase: 'load', done, total });
       if (done >= next) { next = done + (32 << 20); await tick(); }     // reading OPFS never yields by itself; let Stop in
       if (stopFlag) throw new Stopped('loading');
@@ -223,18 +227,23 @@ async function generate(post, { messages, thinking, sampling, maxTokens }) {
   }
   const tPrefill = (performance.now() - t0) / 1000;
   const dec = engine.decoder();
+  const pick = sampling || { greedy: true };
+  const rand = Number.isInteger(pick.seed) ? seededRandom(pick.seed) : Math.random;   // a seed repeats the draws
   let n = 0;
   const t1 = performance.now();
+  // ctx lists exactly the tokens whose keys and values are in the KV cache: a sampled token joins it only
+  // once it has been evaluated, so a Stop (or a full context) never leaves a token there that is not
   while (n < maxTokens) {
-    const t = sample(logits, sampling || { greedy: true });
+    const t = sample(logits, pick, rand);
     if (stopIds.includes(t)) break;
     const text = dec.push(t);
     if (text) post({ type: 'token', text });
-    ctx.push(t); n++;
+    n++;
     await tick();
     if (stopFlag) break;
     if (ctx.length >= nCtx) break;
-    logits = engine.eval([t], ctx.length - 1, false);
+    logits = engine.eval([t], ctx.length, false);
+    ctx.push(t);
   }
   const tail = dec.finish();
   if (tail) post({ type: 'token', text: tail });

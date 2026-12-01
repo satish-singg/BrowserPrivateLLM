@@ -41,9 +41,10 @@ else
   echo "[00_setup] Zig ready: $ZIG ($($ZIG version))"
 fi
 
-# Node.js: use the system one if it is 18 or newer, otherwise install the latest Node.js 22 LTS release
-# from nodejs.org into .tools/node/ (no sudo), verified against nodejs.org's SHASUMS256.txt.
-node_ok() { command -v node >/dev/null 2>&1 && (( $(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0) >= 18 )); }
+# Node.js: the tests run on Node.js 22 (CI pins it). Use the system one if it is 22 or newer, otherwise
+# install the latest Node.js 22 LTS release from nodejs.org into .tools/node/ (no sudo), verified against
+# nodejs.org's SHASUMS256.txt.
+node_ok() { command -v node >/dev/null 2>&1 && (( $(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0) >= 22 )); }
 if node_ok; then
   echo "[00_setup] Node.js $(node -v) already available ($(command -v node))."
 else

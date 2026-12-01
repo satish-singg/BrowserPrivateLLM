@@ -22,8 +22,8 @@ static const u32 TYPE_SIZE[][2] = {   // ggml type -> {block size, bytes per blo
 #define N_TYPES (sizeof TYPE_SIZE / sizeof TYPE_SIZE[0])
 
 void bpl_ggml_type_size(uint32_t type, uint32_t *block, uint32_t *bytes) {
-    *block = type < N_TYPES ? TYPE_SIZE[type][0] : 0;
-    *bytes = type < N_TYPES ? TYPE_SIZE[type][1] : 0;
+    if (block) *block = type < N_TYPES ? TYPE_SIZE[type][0] : 0;
+    if (bytes) *bytes = type < N_TYPES ? TYPE_SIZE[type][1] : 0;
 }
 
 static const u32 SCALAR_SIZE[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
@@ -81,7 +81,7 @@ uint64_t bpl_gguf_mem_bytes(const uint8_t *hdr, uint64_t hdr_len) {
     return align8(nkv * sizeof(bpl_gguf_kv)) + align8(nt * sizeof(bpl_gguf_tensor)) + align8(4 * nt) + 4 * (hash_cap(nkv + nt) + 8);
 }
 
-const char *bpl_gguf_error(const bpl_gguf *g) { return g->error ? g->error : "no error"; }
+const char *bpl_gguf_error(const bpl_gguf *g) { return !g ? "no parser" : g->error ? g->error : "no error"; }
 
 typedef struct { const u8 *p; u64 n, pos; int short_read; } cur;
 
@@ -328,12 +328,17 @@ int bpl_gguf_get_str(const bpl_gguf *g, const char *key, const uint8_t **s, uint
 }
 
 int bpl_gguf_str_array_bytes(const bpl_gguf *g, const char *key, uint64_t *n, uint64_t *bytes) {
+    if (!g || !key || !n || !bytes) return BPL_E_RANGE;
     i64 k = bpl_gguf_find_kv(g, key);
     if (k < 0) return BPL_E_RANGE;
     const bpl_gguf_kv *e = &g->kv[k];
     if (e->type != BPL_GGUF_ARRAY || e->arr_type != BPL_GGUF_STRING) return BPL_E_GGUF;
     u64 pos = e->val, total = 0;
-    for (u64 i = 0; i < e->arr_n; i++) { u64 l = rd(g->hdr + pos, 8); total += l; pos += 8 + l; }
+    for (u64 i = 0; i < e->arr_n; i++) {          // the parser checked every string lies in the header; checked anyway
+        u64 l = rd(g->hdr + pos, 8);
+        if (l > ~0ull - total || l > ~0ull - pos - 8) return BPL_E_GGUF;
+        total += l; pos += 8 + l;
+    }
     *n = e->arr_n; *bytes = total;
     return BPL_OK;
 }

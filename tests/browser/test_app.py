@@ -11,7 +11,9 @@
      attach a text file (it goes into the prompt); refused: a binary file, invalid UTF-8, more than 16
      files; a message too long for the context is refused and its text and file are given back; Stop while
      the prompt is being read withdraws the message and gives back its text and file, and the next message
-     works (the worker's pause between steps is lengthened so Stop lands during the prompt);
+     works (the worker's pause between steps is lengthened so Stop lands during the prompt); Stop while the
+     answer is written leaves in the KV cache bookkeeping only evaluated tokens, and the next turn, reusing the
+     cache, matches the same turn from an empty cache (seeded sampling);
   3. reload the page: the stored model is still there; delete it;
   4. a broken model file fails to load and leaves no model loaded; then the same model from a file the
      user picks loads, and a chat works;
@@ -49,6 +51,43 @@ SERVER_HEADERS = {"Content-Type": "text/javascript", **_H}
 WORKER_SLOW = WORKER.replace("const tick = () => new Promise((r) => setTimeout(r, 0));", SLOW_TICK)
 server = subprocess.Popen([sys.executable, os.path.join(ROOT, "tools", "serve_app.py"), ROOT, str(port)])
 failures, served = [], []
+
+
+# A worker of its own (the app's stays idle): load the stored model, answer and stop after a few tokens,
+# then the next turn twice, once reusing the KV cache and once from an empty one (sampled with the same seed,
+# so the draws match and any difference in the logits can change the answer).
+KV_STOP_PROBE = r"""async () => {
+  const w = new Worker(new URL('worker.mjs', location.href), { type: 'module' });
+  let rid = 0;
+  const run = (msg, onToken) => new Promise((resolve) => {
+    const id = ++rid, out = { text: '', tokens: 0, stats: null, error: null };
+    const h = (e) => {
+      const m = e.data;
+      if (m.rid !== id) return;
+      if (m.type === 'token') { out.text += m.text; out.tokens++; if (onToken) onToken(out); }
+      else if (m.type === 'done') out.stats = m.stats;
+      else if (m.type === 'error') out.error = m.message;
+      else if (m.type === 'finished') { w.removeEventListener('message', h); resolve(out); }
+    };
+    w.addEventListener('message', h);
+    w.postMessage({ ...msg, rid: id });
+  });
+  const errors = [];
+  errors.push((await run({ type: 'init' })).error);
+  errors.push((await run({ type: 'load', from: 'opfs', id: 'tiny-qwen3', nCtx: 4096 })).error);
+  const greedy = { temperature: 1.5, topK: 50, topP: 1, seed: 7 }, u1 = { role: 'user', content: 'Tell me a long story about a cat and a dog' };
+  let sent = false;
+  const a = await run({ type: 'generate', messages: [u1], thinking: false, sampling: greedy, maxTokens: 200 },
+    (o) => { if (!sent && o.tokens >= 6) { sent = true; w.postMessage({ type: 'stop' }); } });
+  const msgs = [u1, { role: 'assistant', content: a.text }, { role: 'user', content: 'Continue the story' }];
+  const b1 = await run({ type: 'generate', messages: msgs, thinking: false, sampling: greedy, maxTokens: 48 });
+  errors.push(a.error, b1.error, (await run({ type: 'reset' })).error);
+  const b2 = await run({ type: 'generate', messages: msgs, thinking: false, sampling: greedy, maxTokens: 48 });
+  errors.push(b2.error);
+  w.terminate();
+  return { errors, stopped: !!(a.stats && a.stats.stopped), aTokens: a.stats ? a.stats.tokens : -1, aCtx: a.stats ? a.stats.contextUsed : -1,
+           prompt1: a.stats ? a.stats.promptTokens : -1, reused: b1.stats ? b1.stats.reused : -1, b1: b1.text, b2: b2.text };
+}"""
 
 
 def check(ok, what):
@@ -126,8 +165,12 @@ try:
             if line.startswith("  ") and ": " in line:
                 k, v = line.strip().split(": ", 1); pub[k] = v
         meta = page.get_attribute('meta[http-equiv="Content-Security-Policy"]', "content")
-        check(all(pub.get(k) == v for k, v in _H.items()) and meta == _H["Content-Security-Policy"].replace("; frame-ancestors 'none'", ""),
-              "the public site's headers and the page's <meta> policy match the local server's")
+        check(pub == _H and meta == _H["Content-Security-Policy"].replace("; frame-ancestors 'none'", ""),
+              f"the public site's headers are exactly the local server's, and the page's <meta> policy matches ({sorted(set(pub) ^ set(_H)) or 'same keys'})")
+        page_headers = page.request.get(base).headers
+        check("frame-ancestors 'none'" in page_headers.get("content-security-policy", "") and
+              page_headers.get("permissions-policy") == _H["Permissions-Policy"],
+              "framing is refused by the response header (a <meta> policy cannot do that), and camera, microphone and location are off")
         check(page.evaluate("() => self.crossOriginIsolated") is True, "the page is cross-origin isolated (COOP and COEP), as threads require")
         n_err = len(errors)
         blocked = page.evaluate("fetch('https://example.com/').then(() => 'sent', () => 'blocked')")
@@ -215,6 +258,17 @@ try:
         st_s = chat(page, "Hello after stop", 1)
         check("16 tokens" in st_s and page.locator("#chat .user").count() == 1, f"the next message after a Stop works: [{st_s}]")
         slow["on"] = False
+
+        # 2d. Stop while the answer is written keeps the KV cache true to what it holds: a worker of its own
+        #     answers, is stopped after a few tokens, and the next turn (which reuses the cache through the
+        #     stopped answer) must be the same as the same turn computed from an empty cache
+        kv = page.evaluate(KV_STOP_PROBE)
+        check(not any(kv["errors"]) and kv["stopped"] and kv["aTokens"] < 200,
+              f"a probe answer was stopped after {kv['aTokens']} tokens ({kv['errors']})")
+        check(kv["aCtx"] == kv["prompt1"] + kv["aTokens"] - 1,
+              f"after the Stop the cache holds the prompt and the evaluated answer tokens only ({kv['aCtx']} = {kv['prompt1']} + {kv['aTokens']} - 1: the last one drawn was never evaluated)")
+        check(kv["reused"] > kv["prompt1"], f"the next turn reused the cache through the stopped answer ({kv['reused']} of its tokens; the first prompt was {kv['prompt1']})")
+        check(kv["b1"] == kv["b2"] and kv["b1"] != "", f"after a Stop the next answer (same seed) is the same as from an empty cache: [{kv['b1']!r}] vs [{kv['b2']!r}]")
 
         # 3. reload: still stored; delete
         page.reload()

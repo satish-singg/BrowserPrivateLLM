@@ -63,6 +63,17 @@ export function argmax(logits) {
   return best;
 }
 
+// A small seeded random source (mulberry32): the same seed gives the same draws, so sampling can be repeated.
+export function seededRandom(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 export function sample(logits, s, rand = Math.random) {
   if (s.greedy || !(s.temperature > 0)) return argmax(logits);
   const k = Math.max(1, Math.min(s.topK || 20, logits.length));

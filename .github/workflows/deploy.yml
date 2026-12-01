@@ -36,7 +36,14 @@ jobs:
       - name: Deploy to Cloudflare Pages
         if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
         run: |
-          npx --yes wrangler@4 pages project create quantum-rishi --production-branch=main 2>/dev/null || true
+          # the project is created only when it is not there yet; any other failure (sign-in, permissions,
+          # account, network) stops the run here with wrangler's own message
+          projects="$(npx --yes wrangler@4 pages project list)" || { echo "::error::wrangler could not list the Pages projects"; exit 1; }
+          if grep -qw quantum-rishi <<<"$projects"; then
+            echo "Pages project quantum-rishi exists."
+          else
+            npx --yes wrangler@4 pages project create quantum-rishi --production-branch=main
+          fi
           npx --yes wrangler@4 pages deploy build/site --project-name=quantum-rishi --branch=main --commit-dirty=true
       - name: Secrets missing
         if: env.CLOUDFLARE_API_TOKEN == '' || env.CLOUDFLARE_ACCOUNT_ID == ''

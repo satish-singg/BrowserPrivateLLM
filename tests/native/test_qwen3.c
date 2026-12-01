@@ -292,6 +292,19 @@ static size_t key_value(const unsigned char *b, size_t n, const char *key) {
     return 0;
 }
 
+// Find a tensor's info in a GGUF buffer by name and return the offset of its type field, or 0.
+static size_t tensor_type_at(const unsigned char *b, size_t n, const char *name) {
+    size_t nl = strlen(name);
+    for (size_t i = 8; i + 8 + nl + 4 < n; i++) {
+        if (memcmp(b + i + 8, name, nl) || b[i] != (unsigned char) nl || b[i + 1]) continue;
+        size_t p = i + 8 + nl;
+        uint32_t nd; memcpy(&nd, b + p, 4);
+        if (nd < 1 || nd > 4) continue;
+        return p + 4 + 8 * (size_t) nd;
+    }
+    return 0;
+}
+
 static int plan_rc(const unsigned char *h, size_t n, uint32_t n_ctx, const char **why) {
     uint64_t mb = bpl_gguf_mem_bytes(h, n), need, bytes;
     void *gm = amalloc(mb);
@@ -321,6 +334,21 @@ static int run_robust(const char *path) {
     memcpy(c, b, n); v = key_value(c, n, "qwen3.attention.key_length");
     if (v) c[v - 4 - strlen("qwen3.attention.key_length") + strlen("qwen3.")] = 'X';   // rename the key: the head size is then missing
     EXPECT(v && plan_rc(c, n, 64, &why) == BPL_E_UNSUPPORTED && strstr(why, "key_length"), "a missing head size (attention.key_length) is refused");
+    // formats this runtime does not implement are refused when planning, before any memory is reserved
+    memcpy(c, b, n); v = key_value(c, n, "general.architecture");
+    if (v) memcpy(c + v + 8, "llama", 5);
+    EXPECT(v && plan_rc(c, n, 64, &why) != BPL_OK, "another architecture (llama) is refused when planning");
+    memcpy(c, b, n); v = tensor_type_at(c, n, "output_norm.weight");
+    if (v) { c[v] = 1; c[v + 1] = c[v + 2] = c[v + 3] = 0; }                    // F16
+    EXPECT(v && plan_rc(c, n, 64, &why) != BPL_OK, "an F16 norm vector (only F32 is implemented) is refused when planning");
+    const unsigned qtypes[] = {2, 23};                                              // Q4_0, IQ4_XS
+    for (int k = 0; k < 2; k++) {
+        memcpy(c, b, n); v = tensor_type_at(c, n, "blk.0.attn_q.weight");
+        if (v) { c[v] = (unsigned char) qtypes[k]; c[v + 1] = c[v + 2] = c[v + 3] = 0; }
+        char what2[120];
+        snprintf(what2, sizeof what2, "a weight matrix of type %u (%s, not implemented) is refused", qtypes[k], k ? "IQ4_XS" : "Q4_0");
+        EXPECT(v && plan_rc(c, n, 64, &why) != BPL_OK, what2);
+    }
 
     // a non-finite F32 weight makes the model permanently unusable
     bpl_qwen3_opts o = {64, 8, 0, 0};

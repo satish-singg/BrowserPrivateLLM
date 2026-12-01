@@ -47,12 +47,36 @@ export class Engine {
   str(p) { const u = this.u8; let e = p; while (u[e]) e++; return dec.decode(u.subarray(p, e)); }
   mark() { return this.top; }
   release(m) { this.top = m; }
+  // a 64-bit size or offset written by the engine, as a JavaScript number (refused when it would lose precision)
+  u64at(p, what) {
+    const v = this.dv.getBigUint64(p, true);
+    if (v > BigInt(Number.MAX_SAFE_INTEGER)) throw new EngineError(`${what} is too large (${v})`);
+    return Number(v);
+  }
 
   // ---- model
-  // opts: { nCtx, nBatch, kvF16, policy (0 ggml_ref, 1 x86, 2 arm) }; onProgress(doneBytes, totalBytes).
-  // nCtx is lowered to the model's trained context when it is longer (the result says which was used).
-  // Every read must return exactly the bytes asked for; a short read is an I/O error.
+  // opts: { nCtx, nBatch, kvF16, policy (0 ggml_ref, 1 x86, 2 arm), maxBytes (optional memory budget) };
+  // onProgress(doneBytes, totalBytes). nCtx is lowered to the model's trained context when it is longer (the
+  // result says which was used). Every read must return exactly the bytes asked for; a short read is an I/O
+  // error. One model per engine. A load that fails (or is cancelled) leaves the engine as it was before it:
+  // the model is destroyed, its weights are unregistered, and its memory is given back to the allocator.
   async loadModel(source, opts, onProgress = () => {}) {
+    if (this.model || this.loading) throw new EngineError('this engine already holds a model; create a new engine for another');
+    if (!Number.isSafeInteger(source.size) || source.size < 0) throw new EngineError(`the model file size ${source.size} is not usable`);
+    const mark = this.mark();
+    this.loading = true;
+    this.pending = 0;
+    try {
+      return await this.loadModelSteps(source, opts, onProgress);
+    } catch (e) {
+      if (this.pending) this.x.bpl_qwen3_destroy(this.pending);
+      this.pending = 0; this.model = 0; this.gguf = 0; this.hp = null;
+      this.release(mark);
+      throw e;
+    } finally { this.loading = false; }
+  }
+
+  async loadModelSteps(source, opts, onProgress) {
     const x = this.x;
     const read = async (off, len) => {
       const b = await source.read(off, len);
@@ -63,14 +87,16 @@ export class Engine {
     let have = Math.min(source.size, 1 << 20);
     let hdr = this.put(await read(0, have));
     const g = this.alloc(256, 8), needp = this.alloc(8, 8);
-    const memBytes = Number(x.bpl_gguf_mem_bytes(hdr, BigInt(have)));
+    const mb = x.bpl_gguf_mem_bytes(hdr, BigInt(have));
+    if (mb > BigInt(256 * 2 ** 20)) throw new EngineError('the GGUF header needs more parser memory than is allowed (256 MiB)');
+    const memBytes = Number(mb);
     if (!memBytes) throw new EngineError('not a GGUF file this engine reads (magic, version or counts)');
     const gmem = this.alloc(memBytes, 8);
     for (;;) {
       const rc = x.bpl_gguf_parse(g, hdr, BigInt(have), BigInt(source.size), gmem, BigInt(memBytes), needp);
       if (rc === 0) break;
       if (rc !== NEED_MORE) throw new EngineError(`GGUF: ${this.str(x.bpl_gguf_error(g))}`);
-      const need = Number(this.dv.getBigUint64(needp, true));
+      const need = this.u64at(needp, 'the GGUF header size');
       if (need > 256 * 2 ** 20) throw new EngineError(`the GGUF header claims ${(need / 2 ** 20).toFixed(0)} MiB of metadata (at most 256 MiB is read)`);
       const more = await read(have, need - have);
       const nh = this.alloc(need, 8);
@@ -86,20 +112,28 @@ export class Engine {
     [opts.nCtx, opts.nBatch, opts.kvF16 ? 1 : 0, opts.policy].forEach((v, i) => this.dv.setUint32(o + 4 * i, v, true));
     let rc = x.bpl_qwen3_plan(g, o, bytesp, whyp);
     if (rc) throw new EngineError(`model: ${this.str(this.dv.getUint32(whyp, true))}`);
-    const bytes = Number(this.dv.getBigUint64(bytesp, true));
+    const bytes = this.u64at(bytesp, 'the model\'s memory plan');
+    // admission: the whole model (weights, KV cache, work space) must fit the budget before any is reserved
+    const needAll = Math.ceil(this.top / 64) * 64 + bytes;
+    if (opts.maxBytes && needAll > opts.maxBytes)
+      throw new EngineError(`this model with a context of ${opts.nCtx} tokens needs about ${(needAll / 2 ** 20).toFixed(0)} MiB of memory, ` +
+        `more than this device can safely give a browser tab (about ${(opts.maxBytes / 2 ** 20).toFixed(0)} MiB). Choose a shorter context or a smaller model.`);
+    if (needAll > 4294901760)
+      throw new EngineError(`this model with a context of ${opts.nCtx} tokens needs about ${(needAll / 2 ** 20).toFixed(0)} MiB, more than a browser tab can address (4 GiB). Choose a shorter context.`);
     const mem = this.alloc(bytes, 64), mp = this.alloc(4, 4);
     rc = x.bpl_qwen3_create(mem, BigInt(bytes), g, o, mp, whyp);
     if (rc) throw new EngineError(`model: ${this.str(this.dv.getUint32(whyp, true))}`);
     const m = this.dv.getUint32(mp, true);
+    this.pending = m;
     // stream every weight through the staging buffer
     const sbp = this.alloc(4, 4), stage = x.bpl_qwen3_stage(m, sbp), sb = this.dv.getUint32(sbp, true);
     const offp = this.alloc(8, 8), nbp = this.alloc(8, 8), namep = this.alloc(4, 4);
     const nw = x.bpl_qwen3_n_weights(m);
     let total = 0, done = 0;
-    for (let i = 0; i < nw; i++) { x.bpl_qwen3_weight(m, i, offp, nbp, namep); total += Number(this.dv.getBigUint64(nbp, true)); }
+    for (let i = 0; i < nw; i++) { x.bpl_qwen3_weight(m, i, offp, nbp, namep); total += this.u64at(nbp, 'a weight size'); }
     for (let i = 0; i < nw; i++) {
       x.bpl_qwen3_weight(m, i, offp, nbp, namep);
-      const off = Number(this.dv.getBigUint64(offp, true)), nb = Number(this.dv.getBigUint64(nbp, true));
+      const off = this.u64at(offp, 'a weight offset'), nb = this.u64at(nbp, 'a weight size');
       for (let d = 0; d < nb;) {
         const k = Math.min(sb, nb - d);
         this.u8.set(await read(off + d, k), stage);
@@ -110,7 +144,7 @@ export class Engine {
       await onProgress(done, total);   // may throw to cancel the load
     }
     if (!x.bpl_qwen3_ready(m)) throw new EngineError('model incomplete after loading every weight');
-    this.model = m;
+    this.model = m; this.pending = 0;
     const hp = x.bpl_qwen3_hp(m), u = (k) => this.dv.getUint32(hp + 4 * k, true);
     this.hp = { nEmbd: u(0), nLayer: u(1), nHead: u(2), nHeadKv: u(3), headDim: u(4), nFf: u(5), nVocab: u(6), nCtxTrain: u(7), tied: u(8), nCtx: opts.nCtx };
     this.opts = opts;
