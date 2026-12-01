@@ -64,6 +64,8 @@ jobs:
           bash "$RUNNER_TEMP/dev/scripts/11_build_site.sh" --path devustad
           mkdir -p build/site/devustad
           cp -R "$RUNNER_TEMP/dev/build/site/." build/site/devustad/
+          # main's headers apply to both sites: when they do not cover every .wasm file, add the dev engines
+          grep -qx '/\*\.wasm' build/site/_headers || printf '\n/devustad/build/*.wasm\n  Cache-Control: no-cache\n' >> build/site/_headers
       - name: Deploy to Cloudflare Pages
         if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
         run: |

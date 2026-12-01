@@ -2,6 +2,11 @@
 //   test_tokenizer fixture VOCAB.bin FIXTURE.bin LABEL   every case encodes to the oracle's ids, and the ids
 //                                                         decode (streamed token by token) to the NFC text
 //   test_tokenizer utf8 VECTORS.bin                      lossy streaming UTF-8 against Python's decoder
+//   test_tokenizer cases VOCAB.bin CASES.inp CASES.out LABEL
+//                                                         llama.cpp's vocabulary test format: each text of
+//                                                         .inp (ended by "\n__ggml_vocab_test__\n") encodes
+//                                                         (without special tokens) to the ids on the same
+//                                                         line of .out (" id id ...")
 // Exit code 0 only if every check passes.
 #include <stdio.h>
 #include <stdlib.h>
@@ -167,9 +172,40 @@ static int run_utf8(const char *path) {
     return pass == cases ? 0 : 1;
 }
 
+static int run_cases(const char *vocab, const char *inp, const char *outp, const char *label) {
+    bpl_tok *t = load_vocab(vocab);
+    size_t ni, no;
+    char *a = (char *) slurp(inp, &ni), *b = (char *) slurp(outp, &no);
+    a[ni] = 0; b[no] = 0;
+    const char *sep = "\n__ggml_vocab_test__\n";
+    char *pa = a, *pb = b, *line = malloc(1u << 20);
+    unsigned cases = 0, pass = 0;
+    if (!line) { fprintf(stderr, "out of memory\n"); return 2; }
+    for (;;) {
+        char *ea = strstr(pa, sep), *eb = strchr(pb, '\n');
+        if (!ea || !eb) break;
+        size_t tl = (size_t) (ea - pa), sb = bpl_tok_scratch_bytes(tl), cap = bpl_tok_max_ids(tl), got_n = 0, ll = 0;
+        void *scratch = aligned(sb);
+        int32_t *got = aligned(4 * cap + 4);
+        int rc = bpl_tok_encode(t, (const uint8_t *) pa, tl, 0, got, cap, &got_n, scratch, sb);
+        for (size_t i = 0; i < got_n && ll < (1u << 20) - 16; i++) ll += (size_t) snprintf(line + ll, (1u << 20) - ll, " %d", got[i]);
+        size_t wl = (size_t) (eb - pb);
+        int ok = rc == BPL_OK && wl == ll && !memcmp(pb, line, wl);
+        cases++;
+        if (ok) pass++;
+        else printf("  FAIL case %u (rc %d) %.*s\n    want:%.*s\n    got: %.*s\n", cases, rc, (int) (tl > 40 ? 40 : tl), pa,
+                    (int) (wl > 200 ? 200 : wl), pb, (int) (ll > 200 ? 200 : ll), line);
+        free(scratch); free(got);
+        pa = ea + strlen(sep); pb = eb + 1;
+    }
+    printf("tokenizer cases %s: %u / %u\n", label, pass, cases);
+    return cases && pass == cases ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "fixture")) return run_fixture(argv[2], argv[3], argv[4]);
     if (argc == 3 && !strcmp(argv[1], "utf8")) return run_utf8(argv[2]);
-    fprintf(stderr, "usage: test_tokenizer fixture VOCAB.bin FIXTURE.bin LABEL | utf8 VECTORS.bin\n");
+    if (argc == 6 && !strcmp(argv[1], "cases")) return run_cases(argv[2], argv[3], argv[4], argv[5]);
+    fprintf(stderr, "usage: test_tokenizer fixture VOCAB.bin FIXTURE.bin LABEL | utf8 VECTORS.bin | cases VOCAB.bin CASES.inp CASES.out LABEL\n");
     return 2;
 }

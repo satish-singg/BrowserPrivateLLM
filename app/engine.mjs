@@ -16,17 +16,21 @@ const dec = { decode: (u) => textDec.decode(u.buffer instanceof ArrayBuffer ? u 
 export class EngineError extends Error {}
 
 const HELPER_STACK = 1 << 20;
-const E_THREADS = -24;            // BPL_E_THREADS (engine/kernels/status.h)     // each helper thread's stack (the engine's frames are small)
+const E_THREADS = -24;
+const HOST_BYTES = 128 << 20;     // memory outside the engine's: a read chunk while loading, logits copies, the page            // BPL_E_THREADS (engine/kernels/status.h)     // each helper thread's stack (the engine's frames are small)
 
 export class Engine {
   // wasm: bytes or a compiled WebAssembly.Module of build/engine_scalar.wasm, engine_simd.wasm or
   // engine_simd_mt.wasm. The _mt build runs on a shared memory; with threads > 1 and spawn, it starts
   // threads - 1 helper threads: spawn({ module, memory, tid, stackTop }) must start app/engine_thread.mjs
-  // with that data in a new worker and return an object with terminate(). The engine then uses as many
-  // threads as have started within readyMs (engine.threads). The thread that calls eval must be allowed to
-  // block (a worker, or Node's main thread). dispose() stops the helpers. If a helper stops responding
-  // during an eval, the engine stops all of them and finishes that eval, and all later ones, on one thread.
-  static async create(wasm, { threads = 1, spawn = null, readyMs = 10000 } = {}) {
+  // with that data in a new worker and return it (a browser Worker or a Node worker_threads Worker: its
+  // error and exit events are watched; anything with terminate() will do). The engine uses the helpers
+  // 1..k that have all started within readyMs, with no gap (engine.threads = 1 + k), and stops the rest;
+  // a helper that fails or exits while starting ends the wait for the ones after it. The thread that calls eval must be
+  // allowed to block (a worker, or Node's main thread). dispose() stops the helpers. If a helper stops
+  // responding during an eval (no progress for stallMs), the engine stops all of them and finishes that
+  // eval, and all later ones, on one thread.
+  static async create(wasm, { threads = 1, spawn = null, readyMs = 10000, stallMs = 5000 } = {}) {
     const mod = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
     const shared = WebAssembly.Module.imports(mod).some((i) => i.kind === 'memory');
     let memory = null, inst;
@@ -38,6 +42,7 @@ export class Engine {
     }
     const e = new Engine(inst, memory);
     e.module = mod;
+    if (shared) e.x.bpl_pool_set_stall_ms(stallMs);
     if (shared && threads > 1 && spawn) await e.startThreads(threads, spawn, readyMs);
     return e;
   }
@@ -53,13 +58,23 @@ export class Engine {
 
   async startThreads(n, spawn, readyMs = 10000) {
     const want = Math.min(n, 16) - 1;
+    const failed = new Set();         // helpers that reported an error or exited
     for (let t = 1; t <= want; t++) {
+      const onFail = () => failed.add(t);
       const bottom = this.alloc(HELPER_STACK, 16);
-      try { this.helpers.push(spawn({ module: this.module, memory: this.mem, tid: t, stackTop: bottom + HELPER_STACK })); } catch { break; }
+      let h;
+      try { h = spawn({ module: this.module, memory: this.mem, tid: t, stackTop: bottom + HELPER_STACK }); } catch { break; }
+      if (!h) break;
+      if (h.addEventListener) { h.addEventListener('error', onFail); h.addEventListener('messageerror', onFail); }
+      else if (h.on) { h.on('error', onFail); h.on('exit', onFail); }
+      this.helpers.push(h);
     }
+    // until every helper is waiting, the next one in line has failed (the run cannot grow), or time is up
     const t0 = Date.now();
-    while (this.x.bpl_pool_ready() < this.helpers.length && Date.now() - t0 < readyMs) await new Promise((r) => setTimeout(r, 5));
+    for (let k; (k = this.x.bpl_pool_ready()) < this.helpers.length && !failed.has(k + 1) && Date.now() - t0 < readyMs;)
+      await new Promise((r) => setTimeout(r, 5));
     this.threads = this.x.bpl_pool_set_threads(1 + this.x.bpl_pool_ready());
+    for (const h of this.helpers.splice(this.threads - 1)) { try { h.terminate(); } catch { /* already gone */ } }
     return this.threads;
   }
 
@@ -164,14 +179,17 @@ export class Engine {
     const bytes = this.u64at(bytesp, 'the model\'s memory plan');
     // admission: everything must fit the budget before the model's memory is reserved: what is held already
     // (header, tokenizer), the model (weights, KV cache, work space), and what each request takes for a while
-    // (the logits of one row, and the tokenizer's scratch for one chunk of text, see encode)
+    // (the logits of one row, and the tokenizer's scratch for one chunk of text, see encode). The WebAssembly
+    // memory never shrinks, so it is at least its present size. Outside it, the host holds a read chunk
+    // while loading, copies of logits and the page itself: HOST_BYTES for all of that.
     const perRequest = 4 * this.nTokens + Number(this.x.bpl_tok_scratch_bytes(ENCODE_CHUNK)) + 4 * this.x.bpl_tok_max_ids(ENCODE_CHUNK) + (1 << 20);
-    const needAll = Math.ceil(this.top / 64) * 64 + bytes + perRequest;
+    const wasmNeed = Math.max(this.mem.buffer.byteLength, Math.ceil(this.top / 64) * 64 + bytes + perRequest);
+    const needAll = wasmNeed + HOST_BYTES;
     if (opts.maxBytes && needAll > opts.maxBytes)
       throw new EngineError(`this model with a context of ${opts.nCtx} tokens needs about ${(needAll / 2 ** 20).toFixed(0)} MiB of memory, ` +
         `more than this device can safely give a browser tab (about ${(opts.maxBytes / 2 ** 20).toFixed(0)} MiB). Choose a shorter context or a smaller model.`);
-    if (needAll > 4294901760)
-      throw new EngineError(`this model with a context of ${opts.nCtx} tokens needs about ${(needAll / 2 ** 20).toFixed(0)} MiB, more than a browser tab can address (4 GiB). Choose a shorter context.`);
+    if (wasmNeed > 4294901760)
+      throw new EngineError(`this model with a context of ${opts.nCtx} tokens needs about ${(wasmNeed / 2 ** 20).toFixed(0)} MiB, more than a browser tab can address (4 GiB). Choose a shorter context.`);
     const mem = this.alloc(bytes, 64), mp = this.alloc(4, 4);
     rc = x.bpl_dense_create(mem, BigInt(bytes), g, o, mp, whyp);
     if (rc) throw new EngineError(`model: ${this.str(this.dv.getUint32(whyp, true))}`);

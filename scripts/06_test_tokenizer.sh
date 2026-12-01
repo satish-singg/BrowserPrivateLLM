@@ -6,6 +6,8 @@
 #     Qwen2 vocabulary with Qwen3's added tokens laid over it (works offline, also in CI);
 #   * the tiny models' fixtures (Qwen3's qwen2 and SmolLM's smollm pre-tokenizer), when
 #     scripts/02_build_reference.sh has written them;
+#   * llama.cpp's StarCoder and Refact test vocabularies (split as smollm, without some single bytes, as
+#     SmolLM2's) on llama.cpp's own cases, and text with the missing bytes against llama.cpp;
 #   * every fetched chat model on its own GGUF vocabulary against the fixture of its tokenizer, when
 #     scripts/01_fetch_models.sh and 02_build_reference.sh have run (the phase 3 gate on Qwen3-0.6B).
 # Needs scripts/00_setup.sh (Zig, Node.js) and scripts/02_build_reference.sh (Python packages, llama.cpp);
@@ -89,7 +91,18 @@ for tiny in tiny-qwen3 tiny-smollm; do
   fi
 done
 
-# 6. Fetched chat models on their own vocabulary
+# 6. Vocabularies split like smollm that lack some single bytes, as SmolLM2's does: llama.cpp's StarCoder and
+#    Refact test vocabularies with llama.cpp's own cases (ids from the Hugging Face tokenizer), and text with
+#    the bytes StarCoder's lacks against llama.cpp at the pinned commit (a byte with no token gives no token)
+for v in starcoder refact; do
+  VG="$LLAMA_DIR/models/ggml-vocab-$v.gguf"
+  vectors "$OUT/$v.vocab.bin" vocab "$LLAMA_DIR" "$VG" --pre-as smollm
+  "$EXE" cases "$OUT/$v.vocab.bin" "$VG.inp" "$VG.out" "llama.cpp $v vocabulary"
+done
+"$EXE" cases "$OUT/starcoder.vocab.bin" "$BPL_ROOT/tests/tokenizer/starcoder_missing_bytes.inp" "$BPL_ROOT/tests/tokenizer/starcoder_missing_bytes.out" \
+  "bytes the StarCoder vocabulary has no token for"
+
+# 7. Fetched chat models on their own vocabulary
 ran=0
 while IFS='|' read -r mid gguf tokid; do
   fix="$BPL_ROOT/reference/tokenizer/$tokid/fixture.jsonl"

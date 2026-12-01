@@ -13,7 +13,7 @@ typedef uint64_t u64;
 struct bpl_tok {
     u32 magic, n_tokens, n_merges, hash_mask, merge_mask, n_added;
     u32 pre;                 // BPL_TOK_PRE_QWEN2 (the default) or BPL_TOK_PRE_SMOLLM
-    i32 byte_id[256];        // token of each single byte
+    i32 byte_id[256];        // token of each single byte, or -1 for a byte the vocabulary lacks
     u32 added_first[257];    // added[] index range per first byte; within a byte, longest first
     u8 *raw;                 // bytes of every token, concatenated
     u32 *raw_off;            // n_tokens + 1
@@ -273,6 +273,7 @@ static i32 tok_lookup(const bpl_tok *t, const u8 *p, size_t n, int added) {
 }
 
 static i32 merge_slot(const bpl_tok *t, i32 a, i32 b) {
+    if (a < 0 || b < 0) return -1;                      // a byte with no token merges with nothing
     u64 key = ((u64) (u32) (a + 1) << 32) | (u32) b;
     for (u32 i = hash_u64(key) & t->merge_mask;; i = (i + 1) & t->merge_mask) {
         if (t->merge_key[i] == key) return (i32) i;
@@ -391,10 +392,14 @@ int bpl_tok_init(void *mem, size_t mem_bytes, const bpl_vocab_src *v, bpl_tok **
         while (t->hash[i]) i = (i + 1) & t->hash_mask;
         t->hash[i] = id + 1;
     }
+    // a vocabulary may lack some single bytes (StarCoder-style ones, SmolLM2's among them, have no token for
+    // 0xC0, 0xC1, 0xF1 and 0xF5-0xFF); such a byte takes part in no merge and gives no token, as in llama.cpp
+    // and the Hugging Face tokenizer. Most bytes must be there, or this is not a byte-level vocabulary.
+    u32 missing = 0;
     for (u32 b = 0; b < 256; b++) {
         u8 one = (u8) b;
         t->byte_id[b] = tok_lookup(t, &one, 1, 0);
-        if (t->byte_id[b] < 0) return BPL_E_VOCAB;
+        if (t->byte_id[b] < 0 && (b < 0x80 || ++missing > 32)) return BPL_E_VOCAB;
     }
 
     // matchable added tokens, grouped by first byte, longest first
@@ -476,6 +481,7 @@ typedef struct {
 } sink;
 
 static void emit(sink *s, i32 id) {
+    if (id < 0) return;                                 // a byte the vocabulary has no token for
     if (s->n >= s->cap) { s->err = BPL_E_OUT_FULL; return; }
     s->ids[s->n++] = id;
 }

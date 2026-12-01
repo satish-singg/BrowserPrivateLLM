@@ -1,11 +1,14 @@
 // test_engine_threads.mjs - the threaded engine (build/engine_simd_mt.wasm through app/engine.mjs, helper
 // threads from app/engine_thread.mjs) behaves like the one-thread engine whatever happens to its helpers:
 // with 2, 3 and 4 threads the logits are bit-identical to the single-thread SIMD build's (a batch prompt
-// with every row, then single tokens); helpers that never start leave one thread, and some failing to
-// spawn leaves the ones that did; a helper that dies while the engine is idle is noticed at the next eval,
-// which still returns the right logits (on one thread, with the helpers stopped); after dispose() the
-// engine works on one thread; and many engines created and disposed in a row leave no thread running
-// (the process ends by itself).
+// with every row, then single tokens); helpers that never start leave one thread, and spawning that fails
+// after one helper leaves two; a helper whose worker fails after it was created (an error event) ends the
+// wait at once and only the gap-free run of helpers before it is used (helper 1 failing: one thread;
+// helper 2 failing: two), the others stopped; a helper that dies holding an unfinished chunk in the middle
+// of an eval, and one that dies while the engine is idle, are noticed after the stall time, and that eval
+// and the later ones still return the right logits (on one thread, with the helpers stopped); after
+// dispose() the engine works on one thread; and many engines created and disposed in a row leave no
+// thread running (the process ends by itself).
 //   node tests/node/test_engine_threads.mjs BUILD_DIR MODEL.gguf
 import fs from 'node:fs';
 import path from 'node:path';
@@ -53,15 +56,37 @@ for (const n of [2, 3, 4]) {
   check(e.threads === 2 && same(await run(e), ref), `only one helper could be spawned: two threads (${e.threads}), right logits`);
   e.dispose();
 }
+// a worker that starts but then fails (as a browser Worker whose module fails to load or run)
+const broken = () => new Worker('throw new Error("helper failed to start")', { eval: true });
+for (const [bad, expect] of [[1, 1], [2, 2]]) {
+  const t0 = Date.now();
+  const e = await Engine.create(MT, { threads: 4, spawn: (d) => (d.tid === bad ? broken() : spawn(d)), readyMs: 20000 });
+  const secs = (Date.now() - t0) / 1000;
+  check(e.threads === expect && e.helpers.length === expect - 1 && secs < 10 && same(await run(e), ref),
+    `helper ${bad} fails after its worker was created: ${e.threads} thread(s) (the helpers before it), the wait ended after ${secs.toFixed(1)} s, right logits`);
+  e.dispose();
+}
 {
-  const e = await Engine.create(MT, { threads: 3, spawn });
+  const e = await Engine.create(MT, { threads: 3, spawn, stallMs: 500 });
+  await e.loadModel(source, OPTS);
+  e.x.bpl_pool_test_hang(2);            // helper 2 stops for good inside its next chunk
+  const t0 = Date.now();
+  const got = [e.eval(prompt, 0, true)];
+  const secs = (Date.now() - t0) / 1000;
+  for (let i = 0; i < 8; i++) got.push(e.eval([(i * 13) % 200], prompt.length + i, false));
+  check(e.threads === 1 && e.helpers.length === 0 && secs < 5 && same(got, ref),
+    `a helper that dies holding a chunk in the middle of an eval: noticed in ${secs.toFixed(1)} s (stall time 0.5 s), the helpers stopped, right logits on one thread`);
+}
+{
+  const e = await Engine.create(MT, { threads: 3, spawn, stallMs: 500 });
   await e.loadModel(source, OPTS);
   await e.helpers[1].terminate();       // dies while waiting for work
   const t0 = Date.now();
   const got = [e.eval(prompt, 0, true)];
+  const secs = (Date.now() - t0) / 1000;
   for (let i = 0; i < 8; i++) got.push(e.eval([(i * 13) % 200], prompt.length + i, false));
-  check(e.threads === 1 && e.helpers.length === 0 && same(got, ref),
-    `a helper that died: noticed in ${((Date.now() - t0) / 1000).toFixed(0)} s, the helpers stopped, right logits on one thread`);
+  check(e.threads === 1 && e.helpers.length === 0 && secs < 5 && same(got, ref),
+    `a helper that died while idle: noticed in ${secs.toFixed(1)} s, the helpers stopped, right logits on one thread`);
 }
 {
   const e = await Engine.create(MT, { threads: 4, spawn });

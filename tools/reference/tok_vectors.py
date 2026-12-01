@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Binary inputs for the native tokenizer test (tests/native/test_tokenizer.c).
 
-  tok_vectors.py vocab LLAMA_CPP_DIR MODEL.gguf [--overlay OVERLAY.json] OUT.bin
+  tok_vectors.py vocab LLAMA_CPP_DIR MODEL.gguf [--overlay OVERLAY.json] [--pre-as smollm] OUT.bin
       the tokenizer arrays of a GGUF file, exactly as stored (tokens, token types, merges). The overlay
       ({"id": [text, type], ...}) replaces single tokens; it is used only to turn llama.cpp's Qwen2
-      vocabulary into a Qwen3 one for the committed fixture (see tests/tokenizer/README.md).
+      vocabulary into a Qwen3 one for the committed fixture (see tests/tokenizer/README.md). --pre-as smollm
+      reads a file whose pre-tokenizer llama.cpp splits exactly as smollm (starcoder, refact) as smollm.
   tok_vectors.py fixture FIXTURE.jsonl[.gz] [--raw] OUT.bin
       the fixture cases with what decoding the ids must give back: the oracle's NFC of each text, or with
       --raw the text itself (a tokenizer without a normaliser, such as SmolLM's)
@@ -30,7 +31,10 @@ def blob(b):
     return struct.pack("<I", len(b)) + b
 
 
-def cmd_vocab(llama_dir, model, out, overlay=None):
+SAME_AS_SMOLLM = {"starcoder", "refact"}   # one regex list in llama.cpp's llama-vocab.cpp
+
+
+def cmd_vocab(llama_dir, model, out, overlay=None, pre_as=None):
     sys.path.insert(0, f"{llama_dir}/gguf-py")
     import gguf
     r = gguf.GGUFReader(model)
@@ -43,6 +47,8 @@ def cmd_vocab(llama_dir, model, out, overlay=None):
         sys.exit(f"{model}: tokenizer.ggml.model is not gpt2 (byte-level BPE)")
     PRE = {"qwen2": 0, "smollm": 1}
     pre = r.fields["tokenizer.ggml.pre"].contents()
+    if pre_as == "smollm" and pre in SAME_AS_SMOLLM:
+        pre = "smollm"
     if pre not in PRE:
         sys.exit(f"{model}: tokenizer.ggml.pre {pre!r} is not one the tokenizer implements ({', '.join(PRE)})")
     toks = strings("tokenizer.ggml.tokens")
@@ -97,15 +103,19 @@ def cmd_utf8(out):
 
 
 if __name__ == "__main__":
-    a, overlay = sys.argv[1:], None
+    a, overlay, pre_as = sys.argv[1:], None, None
     raw = "--raw" in a
     a = [x for x in a if x != "--raw"]
     if "--overlay" in a:
         k = a.index("--overlay")
         overlay = a[k + 1] if k + 1 < len(a) else sys.exit(__doc__)
         del a[k:k + 2]
+    if "--pre-as" in a:
+        k = a.index("--pre-as")
+        pre_as = a[k + 1] if k + 1 < len(a) else sys.exit(__doc__)
+        del a[k:k + 2]
     if a[:1] == ["vocab"] and len(a) == 4:
-        cmd_vocab(a[1], a[2], a[3], overlay)
+        cmd_vocab(a[1], a[2], a[3], overlay, pre_as)
     elif a[:1] == ["fixture"] and len(a) == 3:
         cmd_fixture(a[1], a[2], raw)
     elif a[:1] == ["utf8"] and len(a) == 2:

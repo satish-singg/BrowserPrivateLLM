@@ -183,7 +183,13 @@ async function download(post, id) {
     if (got !== m.sha256) { h.truncate(0); throw new Error(`the downloaded file does not have the pinned SHA-256 (got ${got.slice(0, 16)}...); it was removed`); }
   } finally { h.close(); }
   const vh = await (await dir.getFileHandle(`${id}.verified`, { create: true })).createSyncAccessHandle();
-  try { vh.truncate(0); vh.write(new TextEncoder().encode(m.sha256), { at: 0 }); vh.flush(); } finally { vh.close(); }
+  try {
+    const mark = new TextEncoder().encode(m.sha256);
+    vh.truncate(0);
+    const wrote = vh.write(mark, { at: 0 });
+    if (wrote !== mark.length) throw new Error(`storing the verification mark failed (${wrote} of ${mark.length} bytes); download the model again`);
+    vh.flush();
+  } finally { vh.close(); }
   post({ type: 'downloaded', id });
 }
 

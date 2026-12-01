@@ -22,7 +22,7 @@ for f in bpl_gguf_mem_bytes bpl_gguf_parse bpl_gguf_error bpl_gguf_get_u32 bpl_g
          bpl_dense_plan bpl_dense_create bpl_dense_destroy bpl_dense_hp bpl_dense_n_weights bpl_dense_weight bpl_dense_stage \
          bpl_dense_ingest bpl_dense_ready bpl_dense_eval bpl_argmax bpl_dense_embed bpl_dense_attention bpl_dense_ffn \
          bpl_dense_project bpl_dense_final_norm bpl_dense_lm_head \
-         bpl_pool_set_threads bpl_pool_threads bpl_pool_ready bpl_pool_supported bpl_thread_loop; do ENGINE_EXPORTS+=" -Wl,--export=$f"; done
+         bpl_pool_set_threads bpl_pool_threads bpl_pool_ready bpl_pool_supported bpl_pool_set_stall_ms bpl_pool_test_hang bpl_thread_loop; do ENGINE_EXPORTS+=" -Wl,--export=$f"; done
 ENGINE_SRC="engine/kernels/q8_0.c engine/kernels/kquant.c engine/kernels/pool.c engine/gguf/gguf.c engine/runtime/dense.c engine/tokenizer/tokenizer.c"
 
 COMMON="--target=wasm32-freestanding -O3 -nostdlib -std=c11 -Wall -Wextra -Werror -ffp-contract=off -mbulk-memory -Wl,--no-entry -Wl,--strip-all -Wl,--max-memory=4294901760 -Wl,--export=__heap_base -Wl,--export=__data_end"

@@ -28,14 +28,21 @@ typedef int (*bpl_task_fn)(void *ctx, uint32_t i0, uint32_t i1, uint32_t tid);
 // tasks, from the coordinator.
 uint32_t bpl_pool_set_threads(uint32_t n);
 uint32_t bpl_pool_threads(void);
-// Helpers that have entered bpl_thread_loop (the host waits for them before bpl_pool_set_threads).
+// Helpers 1..k that have all entered bpl_thread_loop: k (the host waits for them before
+// bpl_pool_set_threads). A helper missing from the run (one that failed to start) ends it, as tasks use
+// threads 0..T-1.
 uint32_t bpl_pool_ready(void);
+// How long a task may go without a chunk finishing before a helper counts as lost (at least 100 ms;
+// 5,000 by default). Returns the value set.
+uint32_t bpl_pool_set_stall_ms(uint32_t ms);
+// Test hook: helper tid stops for good inside its next chunk, as a helper that dies mid-task (0: none).
+void bpl_pool_test_hang(uint32_t tid);
 // 1 when the shared-memory build is in use (threads possible), else 0.
 uint32_t bpl_pool_supported(void);
 
 // Run fn over items [0, n) in chunks of grain items (at least 1) on the pool's threads. A helper that
-// stops responding (no chunk finished for about 30 s) fails the task with BPL_E_THREADS; the pool then
-// stays at one thread, because the late helper may still write.
+// stops responding (no chunk finished for the stall time) fails the task with BPL_E_THREADS; the pool then
+// stays at one thread, and the host must stop the helpers, because a late one may still write.
 int bpl_pool_run(bpl_task_fn fn, void *ctx, uint32_t n, uint32_t grain);
 
 // Helper thread entry (WebAssembly shared-memory build): never returns. tid 1..BPL_POOL_MAX_THREADS-1.

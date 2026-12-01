@@ -6,7 +6,8 @@ testing the reference pipeline and the engine without downloading a real model.
 attention (4 query heads, 2 KV heads, head size 16 stated in the file), NEOX RoPE with base 1e6, tied
 output head, the qwen2 pre-tokenizer and the Qwen3 special tokens.
 --arch llama: the layout of SmolLM2: the same without QK-Norm, head size width / heads (not stated), RoPE
-base 1e5 (NORM rotation in llama.cpp), the smollm pre-tokenizer and SmolLM2's first special tokens.
+base 1e5 (NORM rotation in llama.cpp), the smollm pre-tokenizer, SmolLM2's first special tokens, and, as
+in SmolLM2's vocabulary, no token for the bytes 0xC0, 0xC1, 0xF1 and 0xF5-0xFF.
 
 Also writes OUT.tokenizer.json, the same vocabulary in Hugging Face tokenizers format (qwen3: NFC
 normaliser and the Qwen2 split pattern; llama: no normaliser, individual digits, then the GPT-2 split of
@@ -43,12 +44,14 @@ def byte_symbols():
     return [chr(c) for _, c in sorted(zip(bs, cs))]
 
 
+LLAMA = a.arch == "llama"
 syms = byte_symbols()
+if LLAMA:   # SmolLM2's vocabulary has no token for these bytes (0xC0, 0xC1, 0xF1, 0xF5-0xFF); neither has this one
+    syms = [s for b, s in enumerate(syms) if not (b in (0xC0, 0xC1, 0xF1) or b >= 0xF5)]
 merges = ["Ġ t", "h e", "Ġt he", "i n", "Ġ a", "e r", "o n", "Ġ s", "r e", "Ġ w", "a t", "e n", "Ġ o", "Ġ c", "i s",
           "o r", "Ġ b", "Ġ f", "a n", "Ġa n", "Ġ m", "Ġ p", "i t", "Ġ h", "e s", "Ġ d", "a l", "Ġ i", "in g", "Ġ l"]
 tokens = syms + ["".join(m.split()) for m in merges]
 types = [gguf.TokenType.NORMAL] * len(tokens)
-LLAMA = a.arch == "llama"
 specials = [("<|endoftext|>", gguf.TokenType.CONTROL), ("<|im_start|>", gguf.TokenType.CONTROL), ("<|im_end|>", gguf.TokenType.CONTROL)]
 specials += [("<repo_name>", gguf.TokenType.CONTROL), ("<file_sep>", gguf.TokenType.CONTROL)] if LLAMA else \
             [("<think>", gguf.TokenType.USER_DEFINED), ("</think>", gguf.TokenType.USER_DEFINED)]
