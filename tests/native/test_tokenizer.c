@@ -41,9 +41,10 @@ static double now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts
 static bpl_tok *load_vocab(const char *path) {
     size_t n; unsigned char *b = slurp(path, &n);
     reader r = {b, b + n, path};
-    if (memcmp(take(&r, 4), "BPLV", 4) || u32_(&r) != 1) { fprintf(stderr, "%s: not a BPLV v1 file\n", path); exit(2); }
+    if (memcmp(take(&r, 4), "BPLV", 4) || u32_(&r) != 2) { fprintf(stderr, "%s: not a BPLV v2 file\n", path); exit(2); }
     bpl_vocab_src v;
     v.n_tokens = u32_(&r); v.n_merges = u32_(&r);
+    const uint32_t pre = u32_(&r);
     v.tok_off = aligned(4 * ((size_t) v.n_tokens + 1)); memcpy((void *) v.tok_off, take(&r, 4 * ((size_t) v.n_tokens + 1)), 4 * ((size_t) v.n_tokens + 1));
     v.tok_type = aligned(4 * (size_t) v.n_tokens); memcpy((void *) v.tok_type, take(&r, 4 * (size_t) v.n_tokens), 4 * (size_t) v.n_tokens);
     v.merge_off = aligned(4 * ((size_t) v.n_merges + 1)); memcpy((void *) v.merge_off, take(&r, 4 * ((size_t) v.n_merges + 1)), 4 * ((size_t) v.n_merges + 1));
@@ -56,6 +57,7 @@ static bpl_tok *load_vocab(const char *path) {
     double t0 = now();
     int rc = bpl_tok_init(mem, mb, &v, &t);
     if (rc != BPL_OK) { fprintf(stderr, "%s: bpl_tok_init failed (%d)\n", path, rc); exit(1); }
+    if ((rc = bpl_tok_set_pre(t, (int) pre)) != BPL_OK) { fprintf(stderr, "%s: pre-tokenizer %u refused (%d)\n", path, pre, rc); exit(1); }
     // the tokenizer must not depend on the source arrays: wipe them
     memset((void *) v.tok_off, 0xAB, 4 * ((size_t) v.n_tokens + 1)); memset((void *) v.tok_type, 0xAB, 4 * (size_t) v.n_tokens);
     memset((void *) v.merge_off, 0xAB, 4 * ((size_t) v.n_merges + 1)); memset(b, 0xAB, n);

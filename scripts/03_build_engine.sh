@@ -14,15 +14,15 @@ mkdir -p "$BPL_BUILD"
 KDIR="$BPL_ROOT/engine/kernels"
 SRC_HASH="$(cat "$BPL_ROOT"/engine/*/*.c "$BPL_ROOT"/engine/*/*.h | bpl_sha256 | cut -c1-16)"   # every engine source and header
 TOK_EXPORTS=""
-for f in bpl_tok_mem_bytes bpl_tok_init bpl_tok_n_tokens bpl_tok_type bpl_tok_token_bytes bpl_tok_find_added \
+for f in bpl_tok_mem_bytes bpl_tok_init bpl_tok_set_pre bpl_tok_n_tokens bpl_tok_type bpl_tok_token_bytes bpl_tok_find_added \
          bpl_tok_scratch_bytes bpl_tok_max_ids bpl_tok_encode bpl_tok_nfc_scratch_bytes bpl_tok_nfc \
          bpl_utf8_stream_push bpl_utf8_stream_finish; do TOK_EXPORTS+=" -Wl,--export=$f"; done
 ENGINE_EXPORTS="$TOK_EXPORTS"
-for f in bpl_gguf_mem_bytes bpl_gguf_parse bpl_gguf_error bpl_gguf_get_u32 bpl_gguf_str_array_bytes bpl_gguf_str_array bpl_gguf_i32_array \
-         bpl_qwen3_plan bpl_qwen3_create bpl_qwen3_destroy bpl_qwen3_hp bpl_qwen3_n_weights bpl_qwen3_weight bpl_qwen3_stage \
-         bpl_qwen3_ingest bpl_qwen3_ready bpl_qwen3_eval bpl_argmax bpl_qwen3_embed bpl_qwen3_attention bpl_qwen3_ffn \
-         bpl_qwen3_project bpl_qwen3_final_norm bpl_qwen3_lm_head; do ENGINE_EXPORTS+=" -Wl,--export=$f"; done
-ENGINE_SRC="engine/kernels/q8_0.c engine/kernels/kquant.c engine/gguf/gguf.c engine/runtime/qwen3.c engine/tokenizer/tokenizer.c"
+for f in bpl_gguf_mem_bytes bpl_gguf_parse bpl_gguf_error bpl_gguf_get_u32 bpl_gguf_get_str bpl_gguf_str_array_bytes bpl_gguf_str_array bpl_gguf_i32_array \
+         bpl_dense_plan bpl_dense_create bpl_dense_destroy bpl_dense_hp bpl_dense_n_weights bpl_dense_weight bpl_dense_stage \
+         bpl_dense_ingest bpl_dense_ready bpl_dense_eval bpl_argmax bpl_dense_embed bpl_dense_attention bpl_dense_ffn \
+         bpl_dense_project bpl_dense_final_norm bpl_dense_lm_head; do ENGINE_EXPORTS+=" -Wl,--export=$f"; done
+ENGINE_SRC="engine/kernels/q8_0.c engine/kernels/kquant.c engine/gguf/gguf.c engine/runtime/dense.c engine/tokenizer/tokenizer.c"
 
 COMMON="--target=wasm32-freestanding -O3 -nostdlib -std=c11 -Wall -Wextra -Werror -ffp-contract=off -mbulk-memory -Wl,--no-entry -Wl,--strip-all -Wl,--max-memory=4294901760 -Wl,--export=__heap_base -Wl,--export=__data_end"
 SINGLE="-Wl,--export-memory -Wl,--initial-memory=67108864"

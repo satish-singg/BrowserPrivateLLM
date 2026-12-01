@@ -5,7 +5,7 @@ The CPU backend's activation quantisers for Q8_0, Q8_1 and Q8_K are run on rows 
 wide-range, tiny and large values, exact ties and outliers; the emulation must reproduce every int8
 value and every scale (fp16 d for Q8_0/Q8_1, fp16 s for Q8_1, f32 d for Q8_K) exactly, and the Q8_K
 block sums. The k-quant dot products themselves are covered end to end by the layer-local check on
-the tiny k-quant model (tools/reference/qwen3_layers.py).
+the tiny k-quant model (tools/reference/dense_layers.py).
 
 Needs build/reference/bpl_reference and .tools/llama.cpp-*/gguf-py; skips (and passes) without them.
 Usage: test_act_emulation.py ROOT

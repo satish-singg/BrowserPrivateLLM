@@ -1,5 +1,5 @@
-// qwen3.c - see qwen3.h. Freestanding.
-#include "qwen3.h"
+// dense.c - see dense.h. Freestanding.
+#include "dense.h"
 #include "bpl_math.h"
 #include "../kernels/fp16.h"
 #include "../kernels/q8_0.h"
@@ -12,7 +12,7 @@ typedef uint64_t u64;
 typedef int32_t i32;
 typedef int64_t i64;
 
-#define QWEN3_MAGIC 0x334E5751u   // "QWN3"
+#define DENSE_MAGIC 0x334E5751u   // "QWN3"
 #define STAGE_BYTES (4u << 20)
 #define PER_LAYER 11
 enum { L_ATTN_NORM, L_Q, L_K, L_V, L_Q_NORM, L_K_NORM, L_O, L_FFN_NORM, L_GATE, L_UP, L_DOWN };
@@ -34,10 +34,11 @@ typedef struct {
     char name[64];
 } wt;
 
-struct bpl_qwen3 {
+struct bpl_dense {
     u32 magic, n_w, stage_bytes, n_carry, carry_w, failed;   // failed: an ingest error made the model unusable
-    bpl_qwen3_hparams hp;
-    bpl_qwen3_opts o;
+    u32 per_layer;                        // weights per layer: 11 with QK-Norm (Qwen3), 9 without (Llama)
+    bpl_dense_hparams hp;
+    bpl_dense_opts o;
     wt *w;
     u8 *stage;
     u8 carry[216];                        // a quantisation block split across two loading chunks
@@ -74,16 +75,19 @@ static void wname(char *d, int layer, const char *base) {
     scat(d, 64, base); scat(d, 64, ".weight");
 }
 
-static int kv_u32(const bpl_gguf *g, const char *suffix, u32 *out, int required, const char **w) {
-    char k[96] = "qwen3."; scat(k, sizeof k, suffix);
+// Metadata keys are "<architecture>.<suffix>" (qwen3.embedding_length, llama.embedding_length, ...).
+static const char *arch_name(u32 arch) { return arch == BPL_DENSE_LLAMA ? "llama" : "qwen3"; }
+
+static int kv_u32(const bpl_gguf *g, u32 arch, const char *suffix, u32 *out, int required, const char **w) {
+    char k[96] = ""; scat(k, sizeof k, arch_name(arch)); scat(k, sizeof k, "."); scat(k, sizeof k, suffix);
     int rc = bpl_gguf_get_u32(g, k, out);
     if (rc == BPL_E_RANGE && !required) return BPL_OK;
     if (rc) return why(w, rc == BPL_E_RANGE ? BPL_E_UNSUPPORTED : BPL_E_GGUF, rc == BPL_E_RANGE ? "missing key " : "key of the wrong type: ", k, 0);
     return BPL_OK;
 }
 
-static int kv_f32(const bpl_gguf *g, const char *suffix, float *out, int required, const char **w) {
-    char k[96] = "qwen3."; scat(k, sizeof k, suffix);
+static int kv_f32(const bpl_gguf *g, u32 arch, const char *suffix, float *out, int required, const char **w) {
+    char k[96] = ""; scat(k, sizeof k, arch_name(arch)); scat(k, sizeof k, "."); scat(k, sizeof k, suffix);
     int rc = bpl_gguf_get_f32(g, k, out);
     if (rc == BPL_E_RANGE && !required) return BPL_OK;
     if (rc) return why(w, rc == BPL_E_RANGE ? BPL_E_UNSUPPORTED : BPL_E_GGUF, rc == BPL_E_RANGE ? "missing key " : "key of the wrong type: ", k, 0);
@@ -92,27 +96,37 @@ static int kv_f32(const bpl_gguf *g, const char *suffix, float *out, int require
 
 // ---------------------------------------------------------------- planning
 
-static int read_hparams(const bpl_gguf *g, bpl_qwen3_hparams *hp, const char **w) {
+static int read_hparams(const bpl_gguf *g, bpl_dense_hparams *hp, const char **w) {
     const u8 *a; u64 an;
     if (bpl_gguf_get_str(g, "general.architecture", &a, &an)) return why(w, BPL_E_UNSUPPORTED, "missing key general.architecture", 0, 0);
-    if (!streq(a, an, "qwen3")) return why(w, BPL_E_UNSUPPORTED, "the model's architecture is not qwen3 (this runtime implements qwen3 only)", 0, 0);
+    // the two families of dense transformer this runtime implements: Qwen3 (QK-Norm, NEOX RoPE) and Llama
+    // (no QK-Norm, NORM RoPE: llama.cpp's converter permutes Q and K so that adjacent pairs rotate)
+    if (streq(a, an, "qwen3")) { hp->arch = BPL_DENSE_QWEN3; hp->qk_norm = 1; hp->rope_norm = 0; }
+    else if (streq(a, an, "llama")) { hp->arch = BPL_DENSE_LLAMA; hp->qk_norm = 0; hp->rope_norm = 1; }
+    else return why(w, BPL_E_UNSUPPORTED, "the model's architecture is not qwen3 or llama (the families this runtime implements)", 0, 0);
+    const u32 ar = hp->arch;
     int rc;
     u32 kl = 0, vl = 0, rd = 0;
-    if ((rc = kv_u32(g, "embedding_length", &hp->n_embd, 1, w)) || (rc = kv_u32(g, "block_count", &hp->n_layer, 1, w)) ||
-        (rc = kv_u32(g, "attention.head_count", &hp->n_head, 1, w)) || (rc = kv_u32(g, "attention.head_count_kv", &hp->n_head_kv, 1, w)) ||
-        (rc = kv_u32(g, "feed_forward_length", &hp->n_ff, 1, w)) || (rc = kv_u32(g, "context_length", &hp->n_ctx_train, 1, w)) ||
-        (rc = kv_u32(g, "attention.key_length", &kl, 0, w)) || (rc = kv_u32(g, "attention.value_length", &vl, 0, w)) ||
-        (rc = kv_u32(g, "rope.dimension_count", &rd, 0, w)) || (rc = kv_f32(g, "attention.layer_norm_rms_epsilon", &hp->eps, 1, w)))
+    if ((rc = kv_u32(g, ar, "embedding_length", &hp->n_embd, 1, w)) || (rc = kv_u32(g, ar, "block_count", &hp->n_layer, 1, w)) ||
+        (rc = kv_u32(g, ar, "attention.head_count", &hp->n_head, 1, w)) || (rc = kv_u32(g, ar, "attention.head_count_kv", &hp->n_head_kv, 1, w)) ||
+        (rc = kv_u32(g, ar, "feed_forward_length", &hp->n_ff, 1, w)) || (rc = kv_u32(g, ar, "context_length", &hp->n_ctx_train, 1, w)) ||
+        (rc = kv_u32(g, ar, "attention.key_length", &kl, 0, w)) || (rc = kv_u32(g, ar, "attention.value_length", &vl, 0, w)) ||
+        (rc = kv_u32(g, ar, "rope.dimension_count", &rd, 0, w)) || (rc = kv_f32(g, ar, "attention.layer_norm_rms_epsilon", &hp->eps, 1, w)))
         return rc;
     hp->rope_base = 10000.0f;
-    if ((rc = kv_f32(g, "rope.freq_base", &hp->rope_base, 0, w))) return rc;
+    if ((rc = kv_f32(g, ar, "rope.freq_base", &hp->rope_base, 0, w))) return rc;
     // the shapes Qwen3 models use, with room to spare; anything larger is refused before any size is computed
     if (!hp->n_embd || hp->n_embd > 65536 || !hp->n_layer || hp->n_layer > 512 || !hp->n_head || hp->n_head > 1024 ||
         !hp->n_head_kv || hp->n_head_kv > hp->n_head || !hp->n_ff || hp->n_ff > (1u << 20) || !hp->n_ctx_train)
         return why(w, BPL_E_GGUF, "a model dimension is zero or outside the supported range", 0, 0);
     if (hp->n_head % hp->n_head_kv) return why(w, BPL_E_GGUF, "attention.head_count is not a multiple of attention.head_count_kv", 0, 0);
-    // Qwen3's head size is not width / heads (128 against 64 for Qwen3-0.6B), so it must be stated
-    if (!kl) return why(w, BPL_E_UNSUPPORTED, "missing key qwen3.attention.key_length (the head size)", 0, 0);
+    // Qwen3's head size is not width / heads (128 against 64 for Qwen3-0.6B), so it must be stated; a Llama
+    // file states it only when it differs from width / heads
+    if (!kl && ar == BPL_DENSE_QWEN3) return why(w, BPL_E_UNSUPPORTED, "missing key qwen3.attention.key_length (the head size)", 0, 0);
+    if (!kl) {
+        if (hp->n_embd % hp->n_head) return why(w, BPL_E_UNSUPPORTED, "no head size (attention.key_length) and the width is not a multiple of the heads", 0, 0);
+        kl = hp->n_embd / hp->n_head;
+    }
     hp->head_dim = kl;
     if (vl && vl != hp->head_dim) return why(w, BPL_E_UNSUPPORTED, "attention.value_length differs from attention.key_length", 0, 0);
     if (rd && rd != hp->head_dim) return why(w, BPL_E_UNSUPPORTED, "rope.dimension_count differs from the head size (partial RoPE)", 0, 0);
@@ -120,8 +134,11 @@ static int read_hparams(const bpl_gguf *g, bpl_qwen3_hparams *hp, const char **w
     if ((uint64_t) hp->n_head * hp->head_dim > 65536) return why(w, BPL_E_GGUF, "heads x head size above 65536", 0, 0);
     if (!(hp->eps > 0.0f && hp->eps < 1.0f) || !(hp->rope_base > 1.0f && hp->rope_base < 1e12f)) return why(w, BPL_E_GGUF, "RMSNorm epsilon or RoPE base out of range", 0, 0);
     const u8 *st; u64 sn;
-    if (!bpl_gguf_get_str(g, "qwen3.rope.scaling.type", &st, &sn) && !streq(st, sn, "none"))
-        return why(w, BPL_E_UNSUPPORTED, "RoPE scaling (qwen3.rope.scaling.type) is not implemented", 0, 0);
+    char sk[64] = ""; scat(sk, sizeof sk, arch_name(ar)); scat(sk, sizeof sk, ".rope.scaling.type");
+    if (!bpl_gguf_get_str(g, sk, &st, &sn) && !streq(st, sn, "none"))
+        return why(w, BPL_E_UNSUPPORTED, "RoPE scaling (", sk, ") is not implemented");
+    if (bpl_gguf_find_tensor(g, "rope_freqs.weight") >= 0)
+        return why(w, BPL_E_UNSUPPORTED, "RoPE frequency factors (rope_freqs.weight, as in Llama 3) are not implemented", 0, 0);
     return BPL_OK;
 }
 
@@ -152,7 +169,7 @@ static int check_weight(const bpl_gguf *g, const char *name, u32 K, u32 rows, wt
 static const char *const BIAS[] = {"attn_q.bias", "attn_k.bias", "attn_v.bias", "attn_output.bias"};
 
 // Fill ws[0 .. n_w) (or only count when ws is NULL) and check every weight.
-static int collect(const bpl_gguf *g, const bpl_qwen3_hparams *hp, wt *ws, u32 *n_w, const char **w) {
+static int collect(const bpl_gguf *g, const bpl_dense_hparams *hp, wt *ws, u32 *n_w, const char **w) {
     char nm[64];
     u32 D = hp->n_embd, Q = hp->n_head * hp->head_dim, KV = hp->n_head_kv * hp->head_dim, F = hp->n_ff, HD = hp->head_dim;
     i64 e = bpl_gguf_find_tensor(g, "token_embd.weight");
@@ -168,12 +185,16 @@ static int collect(const bpl_gguf *g, const bpl_qwen3_hparams *hp, wt *ws, u32 *
     for (u32 il = 0; il < hp->n_layer; il++) {
         for (u32 j = 0; j < PER_LAYER; j++) {
             wname(nm, (int) il, LNAME[j]);
+            if (!hp->qk_norm && (j == L_Q_NORM || j == L_K_NORM)) {      // Llama: no QK-Norm, and none accepted
+                if (bpl_gguf_find_tensor(g, nm) >= 0) return why(w, BPL_E_UNSUPPORTED, "tensor ", nm, " (QK-Norm) is not part of this Llama runtime");
+                continue;
+            }
             if ((rc = check_weight(g, nm, shape[j][0], shape[j][1], ws ? &ws[n] : 0, w))) return rc;
             n++;
         }
         for (u32 b = 0; b < 4; b++) {
             char bn[64] = "blk."; sutoa(bn, 64, il); scat(bn, 64, "."); scat(bn, 64, BIAS[b]);
-            if (bpl_gguf_find_tensor(g, bn) >= 0) return why(w, BPL_E_UNSUPPORTED, "tensor ", bn, " (attention bias) is not part of Qwen3");
+            if (bpl_gguf_find_tensor(g, bn) >= 0) return why(w, BPL_E_UNSUPPORTED, "tensor ", bn, " (attention bias) is not implemented");
         }
     }
     int tied = bpl_gguf_find_tensor(g, "output.weight") < 0;
@@ -192,8 +213,8 @@ typedef struct { u64 w, desc, data, kc, vc, act, stage, total; u64 act_x, act_xi
 // a * b, or LAYOUT_LIMIT when it would reach it (the plan is then refused)
 static u64 mul_lim(u64 a, u64 b) { return (a && b > LAYOUT_LIMIT / a) ? LAYOUT_LIMIT : a * b; }
 
-static int make_layout(const bpl_qwen3_hparams *hp, const bpl_qwen3_opts *o, const wt *ws, u32 n_w, lay *L, u64 *data_bytes) {
-    u64 p = up(sizeof(struct bpl_qwen3), 64);
+static int make_layout(const bpl_dense_hparams *hp, const bpl_dense_opts *o, const wt *ws, u32 n_w, lay *L, u64 *data_bytes) {
+    u64 p = up(sizeof(struct bpl_dense), 64);
     L->w = p; p = up(p + (u64) n_w * sizeof(wt), 64);
     L->desc = p; p = up(p + (u64) n_w * sizeof(bpl_tensor), 64);
     L->data = p;
@@ -231,7 +252,7 @@ static int make_layout(const bpl_qwen3_hparams *hp, const bpl_qwen3_opts *o, con
     return p < LAYOUT_LIMIT && db < LAYOUT_LIMIT && kvb < LAYOUT_LIMIT ? BPL_OK : BPL_E_RANGE;
 }
 
-static int check_opts(const bpl_qwen3_opts *o, const char **w) {
+static int check_opts(const bpl_dense_opts *o, const char **w) {
     if (!o || !o->n_ctx || !o->n_batch || o->n_batch > 4096 || o->n_ctx > (1u << 20) || o->kv_f16 > 1 || o->policy > BPL_Q8_GGML_ARM)
         return why(w, BPL_E_RANGE, "options out of range (n_ctx 1..2^20, n_batch 1..4096, kv_f16 0/1, policy 0..2)", 0, 0);
     return BPL_OK;
@@ -240,29 +261,29 @@ static int check_opts(const bpl_qwen3_opts *o, const char **w) {
 // Weight records while planning (up to 128 layers); create copies them into the model memory.
 static wt g_plan_ws[2 + PER_LAYER * 128 + 1];
 
-int bpl_qwen3_plan(const bpl_gguf *g, const bpl_qwen3_opts *o, uint64_t *bytes, const char **w) {
-    bpl_qwen3_hparams hp = {0};
+int bpl_dense_plan(const bpl_gguf *g, const bpl_dense_opts *o, uint64_t *bytes, const char **w) {
+    bpl_dense_hparams hp = {0};
     int rc;
     if ((rc = check_opts(o, w)) || (rc = read_hparams(g, &hp, w))) return rc;
     if (hp.n_layer > 128) return why(w, BPL_E_UNSUPPORTED, "more than 128 layers", 0, 0);
     u32 n_w;
     if ((rc = collect(g, &hp, g_plan_ws, &n_w, w))) return rc;
     hp.n_vocab = g_plan_ws[0].rows;
-    if (o->n_ctx > hp.n_ctx_train) return why(w, BPL_E_RANGE, "the context is longer than the model's trained context (qwen3.context_length)", 0, 0);
+    if (o->n_ctx > hp.n_ctx_train) return why(w, BPL_E_RANGE, "the context is longer than the model's trained context (", arch_name(hp.arch), ".context_length)");
     lay L; u64 db;
     if (make_layout(&hp, o, g_plan_ws, n_w, &L, &db)) return why(w, BPL_E_RANGE, "the model and context need more than 1 TiB of memory", 0, 0);
     *bytes = L.total;
     return BPL_OK;
 }
 
-int bpl_qwen3_create(void *mem, uint64_t bytes, const bpl_gguf *g, const bpl_qwen3_opts *o, bpl_qwen3 **out, const char **w) {
+int bpl_dense_create(void *mem, uint64_t bytes, const bpl_gguf *g, const bpl_dense_opts *o, bpl_dense **out, const char **w) {
     u64 need;
-    int rc = bpl_qwen3_plan(g, o, &need, w);
+    int rc = bpl_dense_plan(g, o, &need, w);
     if (rc) return rc;
     if (!mem || ((uintptr_t) mem & 63) || bytes < need) return why(w, BPL_E_SCRATCH, "model memory too small or not 64-byte aligned", 0, 0);
     u8 *b = (u8 *) mem;
-    bpl_qwen3 *m = (bpl_qwen3 *) b;
-    bpl_qwen3_hparams hp = {0};
+    bpl_dense *m = (bpl_dense *) b;
+    bpl_dense_hparams hp = {0};
     read_hparams(g, &hp, w);
     u32 n_w;
     collect(g, &hp, g_plan_ws, &n_w, w);
@@ -271,7 +292,8 @@ int bpl_qwen3_create(void *mem, uint64_t bytes, const bpl_gguf *g, const bpl_qwe
     lay L; u64 db;
     make_layout(&hp, o, g_plan_ws, n_w, &L, &db);
     for (u64 i = 0; i < L.act; i++) b[i] = 0;            // header, records, descriptors, weights, cache
-    m->magic = QWEN3_MAGIC; m->n_w = n_w; m->hp = hp; m->o = *o;
+    m->magic = DENSE_MAGIC; m->n_w = n_w; m->hp = hp; m->o = *o;
+    m->per_layer = hp.qk_norm ? PER_LAYER : PER_LAYER - 2;
     m->w = (wt *) (b + L.w);
     copy_bytes(m->w, g_plan_ws, (u64) n_w * sizeof(wt));
     u64 p = L.data;
@@ -307,24 +329,24 @@ int bpl_qwen3_create(void *mem, uint64_t bytes, const bpl_gguf *g, const bpl_qwe
     return BPL_OK;
 }
 
-static int model_ok(const bpl_qwen3 *m) { return m && ((uintptr_t) m & 63) == 0 && m->magic == QWEN3_MAGIC && m->w && m->n_w; }
+static int model_ok(const bpl_dense *m) { return m && ((uintptr_t) m & 63) == 0 && m->magic == DENSE_MAGIC && m->w && m->n_w; }
 
-const bpl_qwen3_hparams *bpl_qwen3_hp(const bpl_qwen3 *m) { return model_ok(m) ? &m->hp : 0; }
+const bpl_dense_hparams *bpl_dense_hp(const bpl_dense *m) { return model_ok(m) ? &m->hp : 0; }
 
-void bpl_qwen3_destroy(bpl_qwen3 *m) {
+void bpl_dense_destroy(bpl_dense *m) {
     if (!model_ok(m)) return;
     for (u32 i = 0; i < m->n_w; i++)
         if (m->w[i].kind != K_F32) bpl_tensor_invalidate(m->w[i].t);
     m->magic = 0;
 }
-uint32_t bpl_qwen3_n_weights(const bpl_qwen3 *m) { return model_ok(m) ? m->n_w : 0; }
-uint8_t *bpl_qwen3_stage(bpl_qwen3 *m, uint32_t *bytes) {
+uint32_t bpl_dense_n_weights(const bpl_dense *m) { return model_ok(m) ? m->n_w : 0; }
+uint8_t *bpl_dense_stage(bpl_dense *m, uint32_t *bytes) {
     if (!model_ok(m)) { *bytes = 0; return 0; }
     *bytes = m->stage_bytes;
     return m->stage;
 }
 
-int bpl_qwen3_weight(const bpl_qwen3 *m, uint32_t i, uint64_t *offset, uint64_t *bytes, const char **name) {
+int bpl_dense_weight(const bpl_dense *m, uint32_t i, uint64_t *offset, uint64_t *bytes, const char **name) {
     if (!model_ok(m)) return BPL_E_STATE;
     if (i >= m->n_w) return BPL_E_RANGE;
     *offset = m->w[i].off; *bytes = m->w[i].bytes;
@@ -335,9 +357,9 @@ int bpl_qwen3_weight(const bpl_qwen3 *m, uint32_t i, uint64_t *offset, uint64_t 
 static int finite_f32(float v) { union { float f; u32 u; } x = {v}; return ((x.u >> 23) & 0xFF) != 0xFF; }
 
 // Any ingest error marks the whole model failed: it can never become ready (a new model must be created).
-static int fail(bpl_qwen3 *m, int rc) { m->failed = 1; return rc; }
+static int fail(bpl_dense *m, int rc) { m->failed = 1; return rc; }
 
-int bpl_qwen3_ingest(bpl_qwen3 *m, uint32_t i, uint32_t n) {
+int bpl_dense_ingest(bpl_dense *m, uint32_t i, uint32_t n) {
     if (!model_ok(m) || m->failed) return BPL_E_STATE;
     if (i >= m->n_w) return BPL_E_RANGE;
     wt *x = &m->w[i];
@@ -374,7 +396,7 @@ int bpl_qwen3_ingest(bpl_qwen3 *m, uint32_t i, uint32_t n) {
     return BPL_OK;
 }
 
-int bpl_qwen3_ready(const bpl_qwen3 *m) {
+int bpl_dense_ready(const bpl_dense *m) {
     if (!model_ok(m) || m->failed) return 0;
     for (u32 i = 0; i < m->n_w; i++) {
         if (m->w[i].done != m->w[i].bytes) return 0;
@@ -385,8 +407,13 @@ int bpl_qwen3_ready(const bpl_qwen3 *m) {
 
 // ---------------------------------------------------------------- operations
 
-static wt *W(bpl_qwen3 *m, u32 il, u32 j) { return &m->w[2 + il * PER_LAYER + j]; }
-static wt *head(bpl_qwen3 *m) { return m->hp.tied ? &m->w[0] : &m->w[m->n_w - 1]; }
+// Weight j (an L_ index) of layer il. Without QK-Norm the two norm slots are absent, so the later weights of
+// each layer sit two places earlier; L_Q_NORM and L_K_NORM are only asked for when the model has them.
+static wt *W(bpl_dense *m, u32 il, u32 j) {
+    const u32 k = m->hp.qk_norm || j < L_Q_NORM ? j : j - 2;
+    return &m->w[2 + il * m->per_layer + k];
+}
+static wt *head(bpl_dense *m) { return m->hp.tied ? &m->w[0] : &m->w[m->n_w - 1]; }
 
 // ggml rms_norm (+ fused mul): sum of float squares in double, mean = (float)(sum / n),
 // scale = 1.0f / sqrtf(mean + eps), y = x * scale * w
@@ -400,7 +427,7 @@ static void rmsnorm(const float *x, const float *w, float *y, u32 n, float eps) 
 
 // out (rows x w->rows) = in (rows x w->K) times the weight, one activation row at a time. The
 // activations are quantised as ggml does for the weight's type: Q8_0 for Q8_0 weights, Q8_K for k-quants.
-static int matmul(bpl_qwen3 *m, wt *w, const float *in, u32 rows, float *out) {
+static int matmul(bpl_dense *m, wt *w, const float *in, u32 rows, float *out) {
     for (u32 r = 0; r < rows; r++) {
         const float *x = in + (u64) r * w->K;
         float *o = out + (u64) r * w->rows;
@@ -416,7 +443,7 @@ static int matmul(bpl_qwen3 *m, wt *w, const float *in, u32 rows, float *out) {
     return BPL_OK;
 }
 
-static void rope_tables(bpl_qwen3 *m, u32 pos0, u32 n) {
+static void rope_tables(bpl_dense *m, u32 pos0, u32 n) {
     const u32 half = m->hp.head_dim / 2;
     const float theta_scale = bpl_powf_pos(m->hp.rope_base, -2.0f / (float) m->hp.head_dim);
     for (u32 r = 0; r < n; r++) {
@@ -431,31 +458,33 @@ static void rope_tables(bpl_qwen3 *m, u32 pos0, u32 n) {
     }
 }
 
-// NEOX rotation of each head of row r: pairs (i, i + head_dim / 2)
-static void rope_row(const bpl_qwen3 *m, float *x, u32 heads, u32 r) {
-    const u32 HD = m->hp.head_dim, half = HD / 2;
+// Rotation of each head of row r, by the angle of frequency i: NEOX (Qwen3) rotates the pairs
+// (i, i + head_dim / 2), NORM (Llama) the adjacent pairs (2i, 2i + 1).
+static void rope_row(const bpl_dense *m, float *x, u32 heads, u32 r) {
+    const u32 HD = m->hp.head_dim, half = HD / 2, a = m->hp.rope_norm ? 1 : half, st = m->hp.rope_norm ? 2 : 1;
     const float *c = m->rc + r * half, *s = m->rs + r * half;
     for (u32 h = 0; h < heads; h++) {
         float *v = x + h * HD;
         for (u32 i = 0; i < half; i++) {
-            const float x0 = v[i], x1 = v[i + half];
-            v[i] = x0 * c[i] - x1 * s[i];
-            v[i + half] = x0 * s[i] + x1 * c[i];
+            float *p0 = v + i * st, *p1 = p0 + a;
+            const float x0 = *p0, x1 = *p1;
+            *p0 = x0 * c[i] - x1 * s[i];
+            *p1 = x0 * s[i] + x1 * c[i];
         }
     }
 }
 
-static float kv_get(const bpl_qwen3 *m, const u8 *base, u64 idx) {
+static float kv_get(const bpl_dense *m, const u8 *base, u64 idx) {
     return m->o.kv_f16 ? bpl_fp16_to_f32(((const uint16_t *) base)[idx]) : ((const float *) base)[idx];
 }
-static void kv_put(const bpl_qwen3 *m, u8 *base, u64 idx, float v) {
+static void kv_put(const bpl_dense *m, u8 *base, u64 idx, float v) {
     if (m->o.kv_f16) ((uint16_t *) base)[idx] = bpl_f32_to_fp16(v); else ((float *) base)[idx] = v;
 }
 
 // Attention sub-layer on rows x[0..n) at positions pos0..: leaves the output projection's input in
 // m->att and the contribution in out.
-static int attn_block(bpl_qwen3 *m, u32 il, const float *x, u32 n, u32 pos0, float *out) {
-    const bpl_qwen3_hparams *hp = &m->hp;
+static int attn_block(bpl_dense *m, u32 il, const float *x, u32 n, u32 pos0, float *out) {
+    const bpl_dense_hparams *hp = &m->hp;
     const u32 D = hp->n_embd, HD = hp->head_dim, NH = hp->n_head, NKV = hp->n_head_kv, grp = NH / NKV;
     const u32 Q = NH * HD, KVD = NKV * HD;
     if ((u64) pos0 + n > m->o.n_ctx || n == 0 || n > m->o.n_batch) return BPL_E_RANGE;
@@ -465,14 +494,17 @@ static int attn_block(bpl_qwen3 *m, u32 il, const float *x, u32 n, u32 pos0, flo
     if ((rc = matmul(m, W(m, il, L_Q), m->xn, n, m->q)) || (rc = matmul(m, W(m, il, L_K), m->xn, n, m->k)) ||
         (rc = matmul(m, W(m, il, L_V), m->xn, n, m->v)))
         return rc;
-    const float *qn = (const float *) W(m, il, L_Q_NORM)->dst, *kn = (const float *) W(m, il, L_K_NORM)->dst;
+    const float *qn = hp->qk_norm ? (const float *) W(m, il, L_Q_NORM)->dst : 0;
+    const float *kn = hp->qk_norm ? (const float *) W(m, il, L_K_NORM)->dst : 0;
     rope_tables(m, pos0, n);
     u8 *kc = m->kc + (u64) il * m->o.n_ctx * KVD * (m->o.kv_f16 ? 2 : 4);
     u8 *vc = m->vc + (u64) il * m->o.n_ctx * KVD * (m->o.kv_f16 ? 2 : 4);
     for (u32 r = 0; r < n; r++) {
         float *qr = m->q + (u64) r * Q, *kr = m->k + (u64) r * KVD, *vr = m->v + (u64) r * KVD;
-        for (u32 h = 0; h < NH; h++) rmsnorm(qr + h * HD, qn, qr + h * HD, HD, hp->eps);
-        for (u32 h = 0; h < NKV; h++) rmsnorm(kr + h * HD, kn, kr + h * HD, HD, hp->eps);
+        if (hp->qk_norm) {
+            for (u32 h = 0; h < NH; h++) rmsnorm(qr + h * HD, qn, qr + h * HD, HD, hp->eps);
+            for (u32 h = 0; h < NKV; h++) rmsnorm(kr + h * HD, kn, kr + h * HD, HD, hp->eps);
+        }
         rope_row(m, qr, NH, r);
         rope_row(m, kr, NKV, r);
         u64 base = (u64) (pos0 + r) * KVD;
@@ -511,7 +543,7 @@ static int attn_block(bpl_qwen3 *m, u32 il, const float *x, u32 n, u32 pos0, flo
 }
 
 // FFN sub-layer: leaves silu(gate) * up in m->g and the contribution in out.
-static int ffn_block(bpl_qwen3 *m, u32 il, const float *x, u32 n, float *out) {
+static int ffn_block(bpl_dense *m, u32 il, const float *x, u32 n, float *out) {
     const u32 D = m->hp.n_embd, F = m->hp.n_ff;
     if (n > m->o.n_batch) return BPL_E_RANGE;
     const float *wn = (const float *) W(m, il, L_FFN_NORM)->dst;
@@ -525,7 +557,7 @@ static int ffn_block(bpl_qwen3 *m, u32 il, const float *x, u32 n, float *out) {
     return matmul(m, W(m, il, L_DOWN), m->g, n, out);
 }
 
-static int embed_rows(bpl_qwen3 *m, const int32_t *tok, u32 n, float *out) {
+static int embed_rows(bpl_dense *m, const int32_t *tok, u32 n, float *out) {
     const wt *e = &m->w[0];
     const u32 D = m->hp.n_embd, nb = D / 32;
     for (u32 r = 0; r < n; r++) {
@@ -545,7 +577,7 @@ static int embed_rows(bpl_qwen3 *m, const int32_t *tok, u32 n, float *out) {
     return BPL_OK;
 }
 
-static int head_row(bpl_qwen3 *m, const float *xn_row, float *logits) {
+static int head_row(bpl_dense *m, const float *xn_row, float *logits) {
     wt *h = head(m);
     int rc = matmul(m, h, xn_row, 1, m->logit);
     if (rc) return rc;
@@ -553,9 +585,9 @@ static int head_row(bpl_qwen3 *m, const float *xn_row, float *logits) {
     return BPL_OK;
 }
 
-static int usable(const bpl_qwen3 *m) { return bpl_qwen3_ready(m); }
+static int usable(const bpl_dense *m) { return bpl_dense_ready(m); }
 
-int bpl_qwen3_eval(bpl_qwen3 *m, const int32_t *tokens, uint32_t n, uint32_t pos0, float *logits, int all_rows) {
+int bpl_dense_eval(bpl_dense *m, const int32_t *tokens, uint32_t n, uint32_t pos0, float *logits, int all_rows) {
     if (!usable(m)) return BPL_E_STATE;
     if (n == 0 || (u64) pos0 + n > m->o.n_ctx) return BPL_E_RANGE;
     const u32 D = m->hp.n_embd, V = m->hp.n_vocab;
@@ -592,19 +624,19 @@ int32_t bpl_argmax(const float *x, uint32_t n) {
 // Caller buffers of the sub-layer functions: present, and outside the model's own memory (weights, KV
 // cache, activations), so a wrong pointer can never overwrite the model. Row counts are bounded by
 // n_batch where the internal activation buffers are used; their sizes are the caller's contract.
-static int buf_ok(const bpl_qwen3 *m, const void *p, u64 bytes) {
+static int buf_ok(const bpl_dense *m, const void *p, u64 bytes) {
     const uintptr_t a = (uintptr_t) p, b0 = (uintptr_t) m->base;
     return p && a + bytes >= a && (a + bytes <= b0 || a >= b0 + m->total);
 }
 
-int bpl_qwen3_embed(bpl_qwen3 *m, const int32_t *tokens, uint32_t n, float *out) {
+int bpl_dense_embed(bpl_dense *m, const int32_t *tokens, uint32_t n, float *out) {
     if (!usable(m)) return BPL_E_STATE;
     if (n == 0 || n > (1u << 20)) return BPL_E_RANGE;
     if (!buf_ok(m, tokens, 4ull * n) || !buf_ok(m, out, 4ull * n * m->hp.n_embd)) return BPL_E_BOUNDS;
     return embed_rows(m, tokens, n, out);
 }
 
-int bpl_qwen3_attention(bpl_qwen3 *m, uint32_t il, const float *x, uint32_t n, uint32_t pos0, float *core, float *out) {
+int bpl_dense_attention(bpl_dense *m, uint32_t il, const float *x, uint32_t n, uint32_t pos0, float *core, float *out) {
     if (!usable(m)) return BPL_E_STATE;
     if (il >= m->hp.n_layer || n == 0 || n > m->o.n_batch || (u64) pos0 + n > m->o.n_ctx) return BPL_E_RANGE;
     const u32 D = m->hp.n_embd, Q = m->hp.n_head * m->hp.head_dim;
@@ -617,7 +649,7 @@ int bpl_qwen3_attention(bpl_qwen3 *m, uint32_t il, const float *x, uint32_t n, u
     return BPL_OK;
 }
 
-int bpl_qwen3_ffn(bpl_qwen3 *m, uint32_t il, const float *x, uint32_t n, float *core, float *out) {
+int bpl_dense_ffn(bpl_dense *m, uint32_t il, const float *x, uint32_t n, float *core, float *out) {
     if (!usable(m)) return BPL_E_STATE;
     if (il >= m->hp.n_layer || n == 0 || n > m->o.n_batch) return BPL_E_RANGE;
     const u32 D = m->hp.n_embd;
@@ -630,7 +662,7 @@ int bpl_qwen3_ffn(bpl_qwen3 *m, uint32_t il, const float *x, uint32_t n, float *
     return BPL_OK;
 }
 
-int bpl_qwen3_project(bpl_qwen3 *m, uint32_t il, int which, const float *in, uint32_t n, float *out) {
+int bpl_dense_project(bpl_dense *m, uint32_t il, int which, const float *in, uint32_t n, float *out) {
     if (!usable(m)) return BPL_E_STATE;
     if (il >= m->hp.n_layer || n == 0 || n > m->o.n_batch || (which != 0 && which != 1)) return BPL_E_RANGE;
     wt *w = W(m, il, which ? L_DOWN : L_O);
@@ -643,7 +675,7 @@ int bpl_qwen3_project(bpl_qwen3 *m, uint32_t il, int which, const float *in, uin
     return BPL_OK;
 }
 
-int bpl_qwen3_final_norm(bpl_qwen3 *m, const float *x, uint32_t n, float *out) {
+int bpl_dense_final_norm(bpl_dense *m, const float *x, uint32_t n, float *out) {
     if (!usable(m)) return BPL_E_STATE;
     const u32 D = m->hp.n_embd;
     if (n == 0 || n > (1u << 20)) return BPL_E_RANGE;
@@ -652,7 +684,7 @@ int bpl_qwen3_final_norm(bpl_qwen3 *m, const float *x, uint32_t n, float *out) {
     return BPL_OK;
 }
 
-int bpl_qwen3_lm_head(bpl_qwen3 *m, const float *xn, uint32_t n, float *logits) {
+int bpl_dense_lm_head(bpl_dense *m, const float *xn, uint32_t n, float *logits) {
     if (!usable(m)) return BPL_E_STATE;
     const u32 D = m->hp.n_embd;
     if (n == 0 || n > (1u << 20)) return BPL_E_RANGE;

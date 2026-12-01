@@ -168,6 +168,7 @@ details.think .thought { padding: 0 14px 10px; color: var(--muted); font-size: 1
 /* Think: a chip with a bulb, filled when on */
 .chip-toggle { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 11px 0 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); font-size: 12.5px; color: var(--muted); cursor: pointer; user-select: none; transition: background .15s, color .15s, border-color .15s; }
 .chip-toggle svg { width: 15px; height: 15px; }
+.chip-toggle[hidden] { display: none; }
 .chip-toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; }
 .chip-toggle:hover { background: var(--surface-2); }
 .chip-toggle:has(input:checked) { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); }

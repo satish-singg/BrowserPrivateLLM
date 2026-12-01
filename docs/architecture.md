@@ -17,7 +17,7 @@ OPFS                          model files, document index, saved state
 
 ## Model runtimes
 
-Each architecture family has its own `ModelRuntime` (Qwen3, Llama, Qwen2, and later others) implementing one interface:
+Each architecture family is served by a `ModelRuntime` implementing one interface. The dense transformer families share one: `engine/runtime/dense.c` implements Qwen3 and Llama (SmolLM2) today, switching on the family where they differ ([runtime.md](runtime.md)); Qwen2 is to join it, and hybrid architectures get runtimes of their own:
 
 ```text
 plan(config)                    -> tensor list, memory plan, job graph for one layer

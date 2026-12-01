@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Whole-model float64 Qwen3 passes on the dequantised GGUF weights, compared with llama.cpp.
+"""Whole-model float64 passes (Qwen3 or Llama) on the dequantised GGUF weights, compared with llama.cpp.
 
 Two passes over the same token sequence (prompt plus generated tokens, teacher-forced):
   exact     float64 activations everywhere. Saved as OUT.npy: the reference for the engine's fp32 path.
@@ -12,12 +12,12 @@ greedy agreement and top-5 overlap on every row; and the worst row.
 These numbers are reported, not gated (only non-finite values fail): over 28 layers, rounding
 differences between float64 and llama.cpp's float32 change individual quantised activations, and the
 changes grow through the network, so a whole-model distance cannot separate a small implementation
-error from that growth. The strict cross-check is layer-local (qwen3_layers.py).
+error from that growth. The strict cross-check is layer-local (dense_layers.py).
 
 With --kv-f16 both passes round K (after RoPE) and V to fp16 as an fp16 KV cache stores them: the
 reference for llama.cpp's and the engine's fp16 KV cache runs.
 
-Usage: qwen3_numpy.py LLAMA_CPP_DIR MODEL.gguf REF.bin OUT.npy [--report REPORT.json] [--policy x86|arm|ggml_ref] [--kv-f16]
+Usage: dense_numpy.py LLAMA_CPP_DIR MODEL.gguf REF.bin OUT.npy [--report REPORT.json] [--policy x86|arm|ggml_ref] [--kv-f16]
 """
 import argparse, json, os, sys
 
@@ -34,10 +34,10 @@ sys.path.insert(0, f"{a.llama_dir}/gguf-py")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np  # noqa: E402
 import gguf  # noqa: E402
-from qwen3_model import Qwen3  # noqa: E402
+from dense_model import DenseModel  # noqa: E402
 from refbin import read_bplr  # noqa: E402
 
-m = Qwen3(gguf, a.model)
+m = DenseModel(gguf, a.model)
 m.kv_f16 = a.kv_f16
 ref = read_bplr(a.ref)
 seq = np.concatenate([ref["prompt"], ref["gen"][:-1]]).astype(np.int64)

@@ -85,12 +85,12 @@ def run(root, *args, token=None):
                           env=env, capture_output=True, text=True, timeout=120)
 
 
-def fresh_root(pin=GOOD):
+def fresh_root(pin=GOOD, kind="sha256"):
     tmp = tempfile.mkdtemp()
     os.makedirs(os.path.join(tmp, "config"))
     cfg = {"hf_endpoint": "http://unused", "models": [
         {"id": "m", "enabled": True, "licence": "x", "provenance": "test",
-         "files": [{"repo": "o/r", "revision": "0" * 40, "path": "w.bin", "size": len(DATA), "sha256": pin}]}]}
+         "files": [{"repo": "o/r", "revision": "0" * 40, "path": "w.bin", "size": len(DATA), kind: pin}]}]}
     json.dump(cfg, open(os.path.join(tmp, "config/models.json"), "w"))
     return tmp
 
@@ -125,6 +125,19 @@ try:
     check(r.returncode != 0 and "MISMATCH" in r.stdout and GOOD in r.stdout and os.path.exists(os.path.join(root, "models/m/w.bin.bad"))
           and not os.path.exists(os.path.join(root, "models/m/w.bin")),
           "wrong pin is reported with the actual hash and the bytes are quarantined")
+
+    # a file kept in git itself (not Git LFS) is pinned by its git object id
+    GIT_OID = hashlib.sha1(f"blob {len(DATA)}\0".encode() + DATA).hexdigest()
+    root = fresh_root(GIT_OID, "git_oid"); roots.append(root)
+    B.mode = "ok"
+    r = run(root)
+    r2 = run(root)
+    man = json.load(open(os.path.join(root, "models/m/manifest.json")))
+    check(r.returncode == 0 and f"verified git_oid {GIT_OID}" in r.stdout and "already downloaded and verified" in r2.stdout
+          and man["files"]["w.bin"]["git_oid"] == GIT_OID, "a file pinned by its git object id is verified and then skipped")
+    root = fresh_root("1" * 40, "git_oid"); roots.append(root)
+    r = run(root)
+    check(r.returncode != 0 and "MISMATCH" in r.stdout and GIT_OID in r.stdout, "a wrong git object id pin is reported with the actual one")
 
     for mode, label in [("always_cut", "a server that truncates every response"), ("ignore_range", "a server that ignores Range"),
                         ("bad_range", "a server that sends a wrong Content-Range")]:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Layer-local check of llama.cpp against the float64 Qwen3 reference (the strict cross-check).
+"""Layer-local check of llama.cpp against the float64 reference (Qwen3 or Llama) (the strict cross-check).
 
 Whole-model comparisons cannot separate a small implementation difference from rounding differences
 that grow through 28 layers. Here every sub-layer is computed from llama.cpp's own input to it and
@@ -44,7 +44,7 @@ A systematic error, such as a 0.1 % mistake in RoPE, gives a median of about 3e-
 bound by far. Non-finite values fail. The same comparison without activation quantisation is reported
 for information.
 
-Usage: qwen3_layers.py LLAMA_CPP_DIR MODEL.gguf LAYERS.bin REF.bin REPORT.json --policy x86|arm|ggml_ref
+Usage: dense_layers.py LLAMA_CPP_DIR MODEL.gguf LAYERS.bin REF.bin REPORT.json --policy x86|arm|ggml_ref
   LAYERS.bin from `bpl_reference layers` (format version 3), REF.bin from `bpl_reference generate` (its
   full-logit rows include every prompt position).
 """
@@ -63,7 +63,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np  # noqa: E402
 import gguf  # noqa: E402
 from ggml_emul import act_codes  # noqa: E402
-from qwen3_model import Qwen3  # noqa: E402
+from dense_model import DenseModel  # noqa: E402
 from refbin import read_bplr  # noqa: E402
 
 STAGE_MAX, SUB_MAX, SUB_MEDIAN, MEDIAN_MIN_ROWS = 1e-4, 0.01, 1e-4, 8
@@ -104,7 +104,7 @@ for i in range(L):
         raise SystemExit(f"{a.layers}: l_out-{i} is not ffn_out-{i} + ffn_inp-{i}; the recorded FFN output is not the one llama.cpp added")
 T = {k: [t.astype(np.float64) for t in v] for k, v in T.items()}
 
-m = Qwen3(gguf, a.model)
+m = DenseModel(gguf, a.model)
 if (m.D, m.L, m.NH * m.HD) != (D, L, NQ):
     raise SystemExit(f"{a.layers}: dimensions do not match {a.model}")
 ref = read_bplr(a.ref)

@@ -4,7 +4,8 @@
 // Every request carries an id (rid); every reply to it carries the same rid and the request's type as op.
 // Requests:  init | stored | download {id} | delete {id} | load {from: 'opfs', id} or {from: 'file', file}
 //            (load also takes nCtx) | generate {messages, thinking, sampling, maxTokens} | reset | stop
-// Replies:   ready {build} | stored {models} | progress {phase, done, total} | downloaded {id} | loaded {...}
+// Replies:   ready {build} | stored {models} | progress {phase, done, total} | downloaded {id}
+//            | loaded {id, name, hp, nCtx, chat ('qwen3' | 'smollm2'), thinking (whether it has a thinking mode), ...}
 //            | unloaded | prompt {done, total} | token {text} | done {stats} | reset | error {message, stopped}
 //            and last, always: finished
 // One request runs at a time; another is refused with an error (and finished) while one runs. 'stop' is the
@@ -12,11 +13,11 @@
 import { Engine } from './engine.mjs';
 import { MODELS } from './models.mjs';
 import { Sha256 } from './sha256.mjs';
-import { renderQwen3, sample, seededRandom } from './chat.mjs';
+import { CHATS, chatFormat, sample, seededRandom } from './chat.mjs';
 
 const CONTEXTS = [2048, 4096, 8192, 16384];
 let nCtx = 8192;
-let engine = null, wasmModule = null, build = '', ctx = [], stopIds = [];
+let engine = null, wasmModule = null, build = '', ctx = [], stopIds = [], chat = null;
 let busy = false, stopFlag = false, abort = null, wake = null;
 const tick = () => new Promise((r) => setTimeout(r, 0));   // lets a 'stop' message in between steps
 
@@ -189,11 +190,14 @@ async function load(post, msg) {
       if (stopFlag) throw new Stopped('loading');
     });
     e.initTokenizer();
+    // the chat format follows from the file: Qwen3, or SmolLM2 (a Llama file with the smollm tokenizer)
+    const format = chatFormat(hp.arch, e.pre);
+    if (!format) throw new Error(`no chat format is known for this model (${hp.arch}, tokenizer ${e.pre}); the app chats with Qwen3 and SmolLM2 models`);
     const ids = ['<|im_end|>', '<|endoftext|>'].map((t) => e.tokenId(t)).filter((x) => x >= 0);
-    if (!ids.length) throw new Error('this model has no <|im_end|> token; it is not a Qwen3 chat model');
-    engine = e; stopIds = ids; nCtx = hp.nCtx; ctx = [];
+    if (e.tokenId('<|im_start|>') < 0 || !ids.length) throw new Error('this model has no <|im_start|> and <|im_end|> tokens; it is not a chat model the app knows');
+    engine = e; stopIds = ids; nCtx = hp.nCtx; ctx = []; chat = format;
     post({ type: 'loaded', id: msg.from === 'opfs' ? msg.id : null, name: label, hp, build, seconds: (performance.now() - t0) / 1000, nCtx, requestedCtx: want,
-      memoryMiB: e.mem.buffer.byteLength / 2 ** 20 });
+      memoryMiB: e.mem.buffer.byteLength / 2 ** 20, chat: format, thinking: CHATS[format].thinking });
   } finally { close(); }
 }
 
@@ -201,7 +205,7 @@ async function generate(post, { messages, thinking, sampling, maxTokens }) {
   if (!engine) throw new Error('no model loaded');
   if (!Array.isArray(messages) || !messages.length) throw new Error('generate needs messages');
   maxTokens = Math.max(1, Math.min(nCtx, maxTokens | 0 || 512));
-  const prompt = engine.encodeParts(renderQwen3(messages, { thinking: !!thinking, keepEmptyThink: true }));
+  const prompt = engine.encodeParts(CHATS[chat].render(messages, { thinking: !!thinking && CHATS[chat].thinking }));
   if (prompt.length + maxTokens > nCtx)
     throw new Error(`the conversation is ${prompt.length} tokens; with ${maxTokens} more it does not fit in the context of ${nCtx} tokens. ` +
       'Start a new chat, attach less, or load the model with a larger context.');

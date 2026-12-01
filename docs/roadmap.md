@@ -14,7 +14,7 @@ Each phase closes when its gate passes ([testing.md](testing.md)); there are no 
 8. **In-browser self-test and benchmark page.** A subset of the phase 2 fixtures shipped with the app; results shown and exportable as JSON, never uploaded.
 9. **Ask your files.** Text from .txt, .md and code, then PDF text through PDF.js in an isolated worker; chunks of 300-500 tokens with overlap; Qwen3-Embedding-0.6B and optionally the reranker ([models.md](models.md)). Each index stores its configuration (model hash, tokenizer hash, instruction version, chunking version, vector precision, normalisation) and is rebuilt when any of them changes. Gate: embedding parity; retrieval recall, page-citation correctness and refusal on unanswerable questions over a fixed question set.
 10. **Saved prompt state and encrypted history.** KV snapshots with manifests and AES-GCM storage encryption as in [privacy.md](privacy.md).
-11. **More models.** In the order of [models.md](models.md); each joins the app only after passing the same gates.
+11. **More models.** In the order of [models.md](models.md); each joins the app only after passing the same gates. SmolLM2-135M and -360M (Q8_0): the engine side is done (the Llama family of the dense runtime, the `smollm` pre-tokenizer, SmolLM2's chat format, all gates passed on a tiny model of their layout); the real-model gates run on the JioPC before the app lists them.
 12. **Optional.** A Pyodide Python sandbox.
 
 ## Sizes and memory (MiB)

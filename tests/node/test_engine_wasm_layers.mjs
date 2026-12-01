@@ -1,4 +1,4 @@
-// test_engine_wasm_layers.mjs - the layer-local check (as tests/native/test_qwen3.c layers) on the
+// test_engine_wasm_layers.mjs - the layer-local check (as tests/native/test_dense.c layers) on the
 // WebAssembly engine: every sub-layer of build/engine_<build>.wasm on llama.cpp's own input to it.
 //   node tests/node/test_engine_wasm_layers.mjs BUILD MODEL.gguf LAYERS.bin BATCH.bin POLICY
 // Gates as native: every stage (cores, projections on llama.cpp's projection input, final norm, LM head)
@@ -58,31 +58,31 @@ function compare(name, stage, ours, theirs, width) {
 }
 
 const t0 = performance.now(), subs = [];
-call(x.bpl_qwen3_embed(m, pTok, n, pOut), 'embed');
+call(x.bpl_dense_embed(m, pTok, n, pOut), 'embed');
 const emb = get(pOut, n * D);
 let embExact = true;
 for (let k = 0; k < n * D; k++) if (Math.fround(emb[k] + T.aout[0][k]) !== T.finp[0][k]) { embExact = false; break; }
 for (let il = 0; il < L; il++) {
   put(pIn, il === 0 ? emb : T.lout[il - 1]);
-  call(x.bpl_qwen3_attention(m, il, pIn, n, 0, pCore, pOut), 'attention');
+  call(x.bpl_dense_attention(m, il, pIn, n, 0, pCore, pOut), 'attention');
   subs.push(compare(`attention-${il}`, 0, get(pOut, n * D), T.aout[il], D));
   subs.push(compare(`attention-core-${il}`, 1, get(pCore, n * NQ), T.kqv[il], NQ));
   put(pIn, T.kqv[il]);
-  call(x.bpl_qwen3_project(m, il, 0, pIn, n, pOut), 'projection');
+  call(x.bpl_dense_project(m, il, 0, pIn, n, pOut), 'projection');
   subs.push(compare(`attention-proj-${il}`, 1, get(pOut, n * D), T.aout[il], D));
   put(pIn, T.finp[il]);
-  call(x.bpl_qwen3_ffn(m, il, pIn, n, pCore, pOut), 'ffn');
+  call(x.bpl_dense_ffn(m, il, pIn, n, pCore, pOut), 'ffn');
   subs.push(compare(`ffn-${il}`, 0, get(pOut, n * D), T.fout[il], D));
   subs.push(compare(`ffn-core-${il}`, 1, get(pCore, n * NFF), T.swi[il], NFF));
   put(pIn, T.swi[il]);
-  call(x.bpl_qwen3_project(m, il, 1, pIn, n, pOut), 'projection');
+  call(x.bpl_dense_project(m, il, 1, pIn, n, pOut), 'projection');
   subs.push(compare(`ffn-proj-${il}`, 1, get(pOut, n * D), T.fout[il], D));
 }
 put(pIn, T.lout[L - 1]);
-call(x.bpl_qwen3_final_norm(m, pIn, n, pOut), 'final norm');
+call(x.bpl_dense_final_norm(m, pIn, n, pOut), 'final norm');
 subs.push(compare('final_norm', 1, get(pOut, n * D), rnorm, D));
 put(pIn, rnorm);
-call(x.bpl_qwen3_lm_head(m, pIn, n, pLog), 'LM head');
+call(x.bpl_dense_lm_head(m, pIn, n, pLog), 'LM head');
 subs.push(compare('lm_head', 1, get(pLog, n * hp.nVocab), llamaLogits, hp.nVocab));
 
 const stages = subs.filter((s) => s.stage), whole = subs.filter((s) => !s.stage);

@@ -16,7 +16,9 @@
      cache, matches the same turn from an empty cache (seeded sampling);
   3. reload the page: the stored model is still there; delete it;
   4. a broken model file fails to load and leaves no model loaded; then the same model from a file the
-     user picks loads, and a chat works;
+     user picks loads, and a chat works; a tiny model of SmolLM2's layout (Llama architecture, smollm
+     tokenizer) picked next hides the Think chip and chats two turns in SmolLM2's format, the second
+     reusing the cache;
   5. no errors on the page or in the console (CSP violations included).
 
   test_app.py ROOT CHROME_EXECUTABLE        exit code 1 on failure
@@ -152,7 +154,7 @@ try:
         served_paths = []
         for path in ("/app/../tools/serve_app.py", "/app/%2e%2e/tools/serve_app.py", "/app/..%2fconfig/models.json",
                      "/build/../config/models.json", "/app/%2E%2E%2F%2E%2E%2Fetc%2Fpasswd", "/app//../README.md",
-                     "/build/test_qwen3", "/app/..\\README.md"):
+                     "/build/test_dense", "/app/..\\README.md"):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
             conn.request("GET", path)
             st = conn.getresponse().status
@@ -294,6 +296,23 @@ try:
         page.fill("#maxTokens", "16")
         st3 = chat(page, "From a file", 1)
         check("16 tokens" in st3, f"chat with a model from a picked file: [{st3}]")
+        check(page.is_visible(".chip-toggle"), "a Qwen3 model shows the Think chip")
+
+        # 4b. a SmolLM2-layout model (Llama architecture, smollm tokenizer): no Think chip, its own chat format
+        smol = os.path.join(ROOT, "reference", "tiny-smollm", "tiny-smollm.gguf")
+        page.click("#newChat")
+        page.click("#status")
+        page.set_input_files("#file", smol)
+        page.wait_for_function("() => document.getElementById('modelInfo').textContent.includes('tiny-smollm')", timeout=60000)
+        check(not page.is_visible(".chip-toggle"), "a SmolLM2 model (no thinking mode) hides the Think chip")
+        page.select_option("#sampling", "greedy")
+        page.fill("#maxTokens", "16")
+        st4 = chat(page, "Hello 123", 1)
+        st5 = chat(page, "And again", 2)
+        reused4 = int(st5.split("prompt ")[1].split(" tokens")[0]) - int(st5.split("(")[1].split(" read in")[0])
+        prompt4 = int(st4.split("prompt ")[1].split(" tokens")[0])
+        check("16 tokens" in st4 and prompt4 > 20 and reused4 > prompt4,
+              f"two turns with the SmolLM2 chat format (its default system message in the prompt; the second reuses the first: {reused4} > {prompt4}): [{st4}]")
 
         check(not errors, f"no errors on the page ({errors[:3]})")
         browser.close()

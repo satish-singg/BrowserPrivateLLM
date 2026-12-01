@@ -4,16 +4,20 @@
 //     models/templates/Qwen-Qwen3-0.6B.jinja rendered by jinja2), for chats with and without a system
 //     message, earlier turns with reasoning, and thinking on and off; and that control tokens are separate
 //     parts, so user text such as "<|im_start|>" stays text;
+//   * app/chat.mjs renderSmolLM2 against the template inside each fetched SmolLM2 GGUF file (written to
+//     reference/<model>/chat_template.jinja by scripts/02_build_reference.sh; skipped when none is there),
+//     and its shape (default system message, every turn, the answer prompt) always; chatFormat;
 //   * sampling: greedy and top-k 1 are argmax; top-p keeps the smallest nucleus; draws follow the
 //     tempered probabilities;
 //   * splitThinking.
 //   node tests/node/test_app_logic.mjs PYTHON LLAMA_CPP_DIR
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { Sha256 } from '../../app/sha256.mjs';
 import { parseMarkdown } from '../../app/markdown.mjs';
-import { renderQwen3, partsText, sample, argmax, splitThinking, messageWithFiles, decodeAttachment, ATTACHMENT_NOTE, pickModel, seededRandom } from '../../app/chat.mjs';
+import { renderQwen3, renderSmolLM2, chatFormat, SMOLLM2_SYSTEM, partsText, sample, argmax, splitThinking, messageWithFiles, decodeAttachment,
+  ATTACHMENT_NOTE, pickModel, seededRandom } from '../../app/chat.mjs';
 
 const [py, llamaDir] = process.argv.slice(2);
 let failed = 0;
@@ -75,6 +79,44 @@ print(json.dumps(out))
   const parts = renderQwen3(cases[4].messages, { thinking: false });
   check(parts.filter((p) => p.special).every((p) => ['<|im_start|>', '<|im_end|>'].includes(p.text)) &&
         parts.some((p) => !p.special && p.text.includes('a <|im_start|> b')), 'control tokens are separate parts; typed "<|im_start|>" stays text');
+}
+
+// ---- SmolLM2's template: against the template stored in each fetched SmolLM2 file, and its shape
+{
+  const cases = [
+    [{ role: 'user', content: 'What is 2+2?' }],
+    [{ role: 'system', content: 'You are terse.' }, { role: 'user', content: 'Hi' }],
+    [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: 'Hello! How can I help?' }, { role: 'user', content: 'Tell me a joke\nwith two lines' }],
+    [{ role: 'user', content: 'a <|im_start|> b' }, { role: 'assistant', content: 'plain answer' }, { role: 'user', content: 'नमस्ते 123' }],
+  ];
+  const root = new URL('../../', import.meta.url).pathname;
+  const tpls = readdirSync(`${root}reference`).filter((d) => d.startsWith('smollm2-') && existsSync(`${root}reference/${d}/chat_template.jinja`));
+  const script = `
+import json, sys, jinja2
+t = jinja2.Environment().from_string(open(sys.argv[1], encoding="utf-8").read())
+print(json.dumps([t.render(messages=m, add_generation_prompt=True, bos_token="<|im_start|>", eos_token="<|im_end|>") for m in json.loads(sys.stdin.read())]))
+`;
+  for (const d of tpls) {
+    const want = JSON.parse(execFileSync(py, ['-c', script, `${root}reference/${d}/chat_template.jinja`], { input: JSON.stringify(cases) }).toString());
+    let ok = true;
+    cases.forEach((c, i) => {
+      const got = partsText(renderSmolLM2(c));
+      if (got !== want[i]) { ok = false; console.log(`  case ${i}:\n  got  ${JSON.stringify(got)}\n  want ${JSON.stringify(want[i])}`); }
+    });
+    check(ok, `renderSmolLM2 equals the template in ${d}'s GGUF file on ${cases.length} chats`);
+  }
+  if (!tpls.length) console.log('SKIP  renderSmolLM2 against a SmolLM2 file\'s own template (no SmolLM2 model fetched and referenced here)');
+  const t1 = partsText(renderSmolLM2(cases[0])), t3 = partsText(renderSmolLM2(cases[2]));
+  check(t1 === `<|im_start|>system\n${SMOLLM2_SYSTEM}<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n` &&
+        t3.startsWith(t1.replace(/<\|im_start\|>assistant\n$/, '').replace('What is 2+2?', 'Hi')) &&
+        !partsText(renderSmolLM2(cases[1])).includes(SMOLLM2_SYSTEM) &&
+        partsText(renderSmolLM2(cases[2].slice(0, 1))) + 'Hello! How can I help?' === t3.slice(0, t3.indexOf('<|im_end|>\n<|im_start|>user\nTell')),
+        'renderSmolLM2: a default system message unless one is given; each turn continues the previous one exactly (KV reuse)');
+  const parts = renderSmolLM2(cases[3]);
+  check(parts.filter((p) => p.special).every((p) => ['<|im_start|>', '<|im_end|>'].includes(p.text)) &&
+        parts.some((p) => !p.special && p.text.includes('a <|im_start|> b')), 'SmolLM2: control tokens are separate parts; typed "<|im_start|>" stays text');
+  check(chatFormat('qwen3', 'qwen2') === 'qwen3' && chatFormat('llama', 'smollm') === 'smollm2' && chatFormat('llama', 'llama-bpe') === null && chatFormat('gemma', 'x') === null,
+        'chatFormat: Qwen3 files, SmolLM2 files (llama + smollm), nothing else');
 }
 
 // ---- sampling

@@ -54,7 +54,7 @@ build() {
 }
 COMMON="-std=c11 -Wall -Wextra -Werror -ffp-contract=off -D_POSIX_C_SOURCE=200809L"
 build test_gguf "-O1 -g $COMMON -fsanitize=undefined -fsanitize-trap=undefined" "$BPL_ROOT/tests/native/test_gguf.c" "$E/gguf/gguf.c"
-build test_qwen3 "-O3 -march=native $COMMON" "$BPL_ROOT/tests/native/test_qwen3.c" "$E/runtime/qwen3.c" "$E/gguf/gguf.c" "$E/kernels/q8_0.c" "$E/kernels/kquant.c"
+build test_dense "-O3 -march=native $COMMON" "$BPL_ROOT/tests/native/test_dense.c" "$E/runtime/dense.c" "$E/gguf/gguf.c" "$E/kernels/q8_0.c" "$E/kernels/kquant.c"
 
 FAILED=0
 # step ID TITLE INPUT_FILES... -- COMMAND...: run COMMAND (its last output line is the result) unless the
@@ -63,7 +63,7 @@ step() {
   local id="$1" title="$2"; shift 2
   local inputs=() x
   while [[ "$1" != "--" ]]; do inputs+=("$1"); shift; done; shift
-  local key; key="$( { cat "$OUT/test_gguf.stamp" "$OUT/test_qwen3.stamp"; echo "$*"; for x in "${inputs[@]}"; do bpl_sha256 "$x"; done; } | bpl_sha256)"
+  local key; key="$( { cat "$OUT/test_gguf.stamp" "$OUT/test_dense.stamp"; echo "$*"; for x in "${inputs[@]}"; do bpl_sha256 "$x"; done; } | bpl_sha256)"
   local res="$OUT/results/$id"
   mkdir -p "$(dirname "$res")"
   if [[ -f "$res.ok" && "$(cat "$res.key" 2>/dev/null)" == "$key" ]]; then
@@ -83,7 +83,7 @@ MODELS=()
 while IFS='|' read -r mid gguf; do MODELS+=("$mid|$gguf"); done < <(python3 - "$BPL_ROOT" "$ONLY" <<'EOF'
 import json, os, sys
 root, only = sys.argv[1], [x for x in sys.argv[2].split(",") if x]
-out = [(t, os.path.join(root, "reference", t, t + ".gguf")) for t in ("tiny-qwen3", "tiny-qwen3-k")]
+out = [(t, os.path.join(root, "reference", t, t + ".gguf")) for t in ("tiny-qwen3", "tiny-qwen3-k", "tiny-smollm")]
 for m in json.load(open(os.path.join(root, "config/models.json")))["models"]:
     if m.get("enabled") and m.get("role") == "chat":
         out.append((m["id"], os.path.join(root, "models", m["id"], m["files"][0]["path"])))
@@ -107,19 +107,19 @@ for entry in "${MODELS[@]}"; do
     step "$mid/fuzz" "GGUF reader fuzz" "$gguf" -- "$OUT/test_gguf" fuzz "$gguf"
   fi
   if [[ "$mid" == tiny-* ]]; then
-    step "$mid/robust" "runtime robustness" "$gguf" -- "$OUT/test_qwen3" robust "$gguf"
+    step "$mid/robust" "runtime robustness" "$gguf" -- "$OUT/test_dense" robust "$gguf"
     for b in scalar simd; do
       step "$mid/lifecycle_$b" "engine load lifecycle ($b)" "$gguf" "$BPL_BUILD/engine_$b.wasm" "$BPL_ROOT/app/engine.mjs" "$BPL_ROOT/tests/node/test_engine_lifecycle.mjs" -- \
         node "$BPL_ROOT/tests/node/test_engine_lifecycle.mjs" "$BPL_BUILD/engine_$b.wasm" "$gguf"
     done
   fi
-  if ! reason="$("$OUT/test_qwen3" check "$gguf")"; then
+  if ! reason="$("$OUT/test_dense" check "$gguf")"; then
     echo "  runtime: not supported yet ($reason); skipped"; continue
   fi
   names=(); while IFS=$'\t' read -r name _; do names+=("$name"); done < "$ref/prompts.tsv"
   for p in "${names[@]}"; do
     step "$mid/layers_$p" "layer-local $p" "$gguf" "$ref/layers/$p.layers.bin" "$ref/batch/$p.bin" -- \
-      "$OUT/test_qwen3" layers "$gguf" "$ref/layers/$p.layers.bin" "$ref/batch/$p.bin" "$policy"
+      "$OUT/test_dense" layers "$gguf" "$ref/layers/$p.layers.bin" "$ref/batch/$p.bin" "$policy"
   done
   # the float64 reference for a variant: the fp16 KV cache run has its own (K and V rounded to fp16)
   deq_for() { if [[ "$1" == kv_f16 && -f "$ref/deq/${2}_kv_f16.json" ]]; then echo "$ref/deq/${2}_kv_f16.json"; else echo "$ref/deq/$2.json"; fi; }
@@ -127,7 +127,7 @@ for entry in "${MODELS[@]}"; do
     local v="$1" p="$2" kv="$3" pre="$4" label="$5"; shift 5
     local j="$OUT/results/$mid/gen_${v}_$p.json" deq; deq="$(deq_for "$v" "$p")"
     step "$mid/gen_${v}_$p" "$label" "$gguf" "$ref/$v/$p.bin" "$deq" "$@" -- \
-      bash -c "'$OUT/test_qwen3' generate '$gguf' '$ref/$v/$p.bin' '$policy' $kv $pre '$j' && '$PY' '$BPL_ROOT/tools/reference/check_qwen3_generate.py' '$j' '$deq' ${*:+--same-as '$*' 'batched prefill'}"
+      bash -c "'$OUT/test_dense' generate '$gguf' '$ref/$v/$p.bin' '$policy' $kv $pre '$j' && '$PY' '$BPL_ROOT/tools/reference/check_generate.py' '$j' '$deq' ${*:+--same-as '$*' 'batched prefill'}"
   }
   for p in "${names[@]}"; do run_gen batch "$p" f32 batch "whole model $p"; done
   first="${names[0]}"
@@ -141,7 +141,7 @@ for entry in "${MODELS[@]}"; do
     local same=""; [[ "$b" == scalar ]] && same="--same-as '$nat' 'the native engine'"
     step "$mid/wasm_${b}_${v}_$p" "$label" "$gguf" "$ref/$v/$p.bin" "$deq" "$nat" "$BPL_BUILD/engine_$b.wasm" "$BPL_ROOT/app/engine.mjs" \
       "$BPL_ROOT/tests/node/test_engine_wasm.mjs" -- \
-      bash -c "node '$BPL_ROOT/tests/node/test_engine_wasm.mjs' $b '$gguf' '$ref/$v/$p.bin' '$policy' $kv $pre '$j' && '$PY' '$BPL_ROOT/tools/reference/check_qwen3_generate.py' '$j' '$deq' $same"
+      bash -c "node '$BPL_ROOT/tests/node/test_engine_wasm.mjs' $b '$gguf' '$ref/$v/$p.bin' '$policy' $kv $pre '$j' && '$PY' '$BPL_ROOT/tools/reference/check_generate.py' '$j' '$deq' $same"
   }
   for p in "${names[@]}"; do run_wasm scalar batch "$p" f32 batch "WebAssembly scalar $p"; done
   for p in "${names[@]}"; do

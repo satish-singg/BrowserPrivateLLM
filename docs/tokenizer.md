@@ -1,19 +1,24 @@
 # Tokenizer
 
-`engine/tokenizer/` turns text into token ids and ids back into text for the Qwen2 / Qwen3 family. It is freestanding C, like the kernels: no libc, no allocation, all memory from the caller. The same source builds natively and as `build/tokenizer.wasm`. The Hugging Face tokenizer of the model is the oracle, because it is the tokenizer the model was trained with; the engine reproduces it exactly, including where llama.cpp differs from it (NFC normalisation).
+`engine/tokenizer/` turns text into token ids and ids back into text for the Qwen2 / Qwen3 and SmolLM families. It is freestanding C, like the kernels: no libc, no allocation, all memory from the caller. The same source builds natively and as `build/tokenizer.wasm`. The Hugging Face tokenizer of the model is the oracle, because it is the tokenizer the model was trained with; the engine reproduces it exactly, including where llama.cpp differs from it (the NFC normalisation of Qwen's tokenizer).
 
 ## Encoding
 
 1. **Added tokens** are cut out of the raw text first, leftmost-longest. CONTROL tokens (GGUF token type 3, such as `<|im_start|>`) are matched only when special parsing is on; USER_DEFINED tokens (type 4, such as `<think>`) are always matched. This is what the oracle does with `encode_special_tokens`: its non-special added tokens stay tokens even when special tokens are read as text. Tokens named `[PAD<id>]` are placeholders that the GGUF converter adds for ids the Hugging Face vocabulary lacks (type UNUSED; USER_DEFINED in older files, such as llama.cpp's `ggml-vocab-qwen2.gguf`); they are never matched.
-2. **NFC.** Every other segment is normalised to NFC.
-3. **Pre-tokenizer.** The segment is split by the Qwen2 pattern, implemented as a hand-written matcher that follows the regular expression's alternation order and backtracking:
+2. **Pre-tokenizer.** The vocabulary's pre-type (`tokenizer.ggml.pre`, set with `bpl_tok_set_pre`) decides the rest. Both are hand-written matchers that follow the regular expression's alternation order and backtracking.
+   - **qwen2** (Qwen3, the default): the segment is normalised to NFC, then split by
 
-   ```text
-   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-   ```
+     ```text
+     (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+     ```
 
-   Case folding lets `'ſ` (U+017F) count as `'s`. Combining marks are neither letters nor numbers, which is why scripts such as Devanagari split between a consonant and its vowel sign.
-4. **Byte-level BPE.** Each piece's UTF-8 bytes start as single-byte tokens and are merged lowest rank first, leftmost on ties, with a heap and lazy invalidation, so long pieces (a run of 60,000 spaces) take O(n log n).
+     Case folding lets `'ſ` (U+017F) count as `'s`. Combining marks are neither letters nor numbers, which is why scripts such as Devanagari split between a consonant and its vowel sign.
+   - **smollm** (SmolLM2): no normaliser. Every `\p{N}` character becomes a piece of its own (the Hugging Face `Digits` pre-tokenizer with individual digits), and each run between them is split by the GPT-2 pattern of the `ByteLevel` pre-tokenizer, whose contractions are case-sensitive:
+
+     ```text
+     's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+     ```
+3. **Byte-level BPE.** Each piece's UTF-8 bytes start as single-byte tokens and are merged lowest rank first, leftmost on ties, with a heap and lazy invalidation, so long pieces (a run of 60,000 spaces) take O(n log n).
 
 ## Unicode data
 

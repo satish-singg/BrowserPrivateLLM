@@ -49,6 +49,32 @@ def sha256_file(path):
             h.update(b)
 
 
+def git_blob_sha1(path):
+    """The git object id of a file (SHA-1 of "blob <size>\\0" and its bytes): how Hugging Face identifies a
+    file that is not stored with Git LFS, such as tokenizer.json."""
+    h = hashlib.sha1(f"blob {os.path.getsize(path)}\0".encode())
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(CHUNK)
+            if not b:
+                return h.hexdigest()
+            h.update(b)
+
+
+def pin_of(f):
+    """A file's pin in config/models.json: ("sha256", hex) for Git LFS files, ("git_oid", hex) for files
+    kept in git itself. Both identify the exact bytes."""
+    if f.get("sha256"):
+        return "sha256", f["sha256"]
+    if f.get("git_oid"):
+        return "git_oid", f["git_oid"]
+    return None, None
+
+
+def digest(path, kind):
+    return sha256_file(path) if kind == "sha256" else git_blob_sha1(path)
+
+
 def origin(url):
     u = urllib.parse.urlsplit(url)
     return (u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80))
@@ -175,10 +201,10 @@ def read_stamp(stamp):
         return None
 
 
-def write_stamp(stamp, path, digest, extra):
+def write_stamp(stamp, path, kind, value, extra):
     st = os.stat(path)
     with open(stamp, "w") as s:
-        json.dump({"sha256": digest, "size": st.st_size, "mtime_ns": st.st_mtime_ns, **extra}, s)
+        json.dump({kind: value, "size": st.st_size, "mtime_ns": st.st_mtime_ns, **extra}, s)
 
 
 def main():
@@ -203,52 +229,52 @@ def main():
         os.makedirs(mdir, exist_ok=True)
         manifest = {"id": m["id"], "licence": m["licence"], "provenance": m["provenance"], "files": {}}
         for f in m["files"]:
-            want = f.get("sha256")
+            kind, want = pin_of(f)
             if not want:
-                raise SystemExit(f"{m['id']}/{f['path']}: no sha256 pin in config/models.json")
+                raise SystemExit(f"{m['id']}/{f['path']}: no sha256 or git_oid pin in config/models.json")
             dest = os.path.join(mdir, f["path"])
             stamp = dest + ".verified"
             url = f"{endpoint}/{f['repo']}/resolve/{f['revision']}/{urllib.parse.quote(f['path'])}"
             info = read_stamp(stamp) if os.path.exists(dest) else None
-            if info and info.get("sha256") == want:
+            if info and info.get(kind) == want:
                 st = os.stat(dest)
                 if st.st_size == info.get("size") == f["size"] and st.st_mtime_ns == info.get("mtime_ns"):
                     print(f"[fetch] {m['id']}/{f['path']}: already downloaded and verified")
                 else:
                     print(f"[fetch] {m['id']}/{f['path']}: changed since it was verified; hashing again", flush=True)
-                    got = sha256_file(dest) if st.st_size == f["size"] else None
+                    got = digest(dest, kind) if st.st_size == f["size"] else None
                     if got != want:
                         os.replace(dest, dest + ".bad")
                         os.remove(stamp)
                         print(f"    MISMATCH: the file no longer has the pinned hash (now {got}); moved to {dest}.bad, downloading again")
                         info = None
                     else:
-                        write_stamp(stamp, dest, got, {k: info.get(k) for k in ("served_by", "redirects", "fetched")})
+                        write_stamp(stamp, dest, kind, got, {k: info.get(k) for k in ("served_by", "redirects", "fetched")})
                         info = read_stamp(stamp)
                 if info:
                     manifest["files"][f["path"]] = {"url": url, "served_by": info.get("served_by"), "redirects": info.get("redirects"),
-                                                    "size": f["size"], "sha256": want, "fetched": info.get("fetched")}
+                                                    "size": f["size"], kind: want, "fetched": info.get("fetched")}
                     continue
             print(f"[fetch] {m['id']}/{f['path']}: {human(f['size'])} from {url}")
             part = dest + ".part"
             served_by, hops = download(url, part, f["size"], token, ep_origin)
             size = os.path.getsize(part)
             print("    hashing ...", flush=True)
-            got = sha256_file(part)
+            got = digest(part, kind)
             if size != f["size"] or got != want:
                 bad = dest + ".bad"
                 os.replace(part, bad)
-                print(f"    MISMATCH: expected size {f['size']} sha256 {want}\n"
-                      f"              actual   size {size} sha256 {got}\n"
+                print(f"    MISMATCH: expected size {f['size']} {kind} {want}\n"
+                      f"              actual   size {size} {kind} {got}\n"
                       f"    bytes kept as {bad}; delete it and re-run, or correct config/models.json if the pin is wrong")
                 failed += 1
                 continue
             os.replace(part, dest)
             when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            write_stamp(stamp, dest, got, {"served_by": served_by, "redirects": hops, "fetched": when})
-            manifest["files"][f["path"]] = {"url": url, "served_by": served_by, "redirects": hops, "size": size, "sha256": got, "fetched": when}
+            write_stamp(stamp, dest, kind, got, {"served_by": served_by, "redirects": hops, "fetched": when})
+            manifest["files"][f["path"]] = {"url": url, "served_by": served_by, "redirects": hops, "size": size, kind: got, "fetched": when}
             fetched += 1
-            print(f"    verified sha256 {got} (served by {served_by}, {hops} redirect(s))")
+            print(f"    verified {kind} {got} (served by {served_by}, {hops} redirect(s))")
         with open(os.path.join(mdir, "manifest.json"), "w") as out:
             json.dump(manifest, out, indent=1)
     if failed:

@@ -1,5 +1,5 @@
 // main.mjs - the page: model setup and the chat view. All work happens in worker.mjs.
-import { QWEN3_SAMPLING, splitThinking, messageWithFiles, decodeAttachment, ATTACH_LIMITS, pickModel } from './chat.mjs';
+import { QWEN3_SAMPLING, SMOLLM2_SAMPLING, splitThinking, messageWithFiles, decodeAttachment, ATTACH_LIMITS, pickModel } from './chat.mjs';
 import { parseMarkdown, toDom } from './markdown.mjs';
 
 // The site's own address: Cloudflare's project address forwards to it (preview deployments do not).
@@ -62,6 +62,8 @@ function refresh() {
   $('input').placeholder = loaded ? (TOUCH ? 'Message' : `Message ${loaded.short}  (Enter to send, Shift+Enter for a new line)`) : 'Load a model to start chatting';
   $('cancel').hidden = !(pending && (pending.op === 'download' || pending.op === 'load'));
   $('attachBtn').disabled = readingFiles;
+  // the Think chip only for a model with a thinking mode (Qwen3; not SmolLM2)
+  document.querySelector('.chip-toggle').hidden = !!loaded && !loaded.thinking;
   $('newChat').disabled = working || (!messages.length && !turn);
   for (const b of $('storedRow').querySelectorAll('button')) b.disabled = working;
   $('file').disabled = working;
@@ -286,8 +288,9 @@ function send() {
   const userMsg = { role: 'user', content: messageWithFiles(text, files) };
   messages.push(userMsg);
   const userDiv = addUser(text, files);
-  const thinking = $('thinking').checked;
-  const sampling = $('sampling').value === 'greedy' ? { greedy: true } : (thinking ? QWEN3_SAMPLING.thinking : QWEN3_SAMPLING.plain);
+  const thinking = loaded.thinking && $('thinking').checked;
+  const sampling = $('sampling').value === 'greedy' ? { greedy: true } :
+    loaded.chat === 'smollm2' ? SMOLLM2_SAMPLING : (thinking ? QWEN3_SAMPLING.thinking : QWEN3_SAMPLING.plain);
   turn = { raw, files, userMsg, userDiv, div: addAssistant(), text: '', t0: performance.now() };
   turn.rid = request('generate', { messages, thinking, sampling, maxTokens: Math.max(16, Math.min(3000, +$('maxTokens').value || 512)) });
 }
@@ -331,7 +334,8 @@ worker.onmessage = (e) => {
     case 'downloaded': $('progressText').textContent = 'Downloaded. Load it to start chatting.'; rate = null; break;
     case 'loaded': {
       const c = m.id && storedModels.find((x) => x.id === m.id);
-      loaded = { id: m.id, name: m.name, short: c ? `${c.family || c.name}${c.quant ? ` ${c.quant.split(' ')[0]}` : ''}` : m.name.replace(/\.gguf$/i, ''), nCtx: m.nCtx };
+      loaded = { id: m.id, name: m.name, short: c ? `${c.family || c.name}${c.quant ? ` ${c.quant.split(' ')[0]}` : ''}` : m.name.replace(/\.gguf$/i, ''), nCtx: m.nCtx,
+        chat: m.chat, thinking: m.thinking };
       $('progressBox').hidden = true; rate = null;
       $('modelInfo').textContent = `Loaded ${m.name}: ${m.hp.nLayer} layers, width ${m.hp.nEmbd}, vocabulary ${m.hp.nVocab}; loaded in ${m.seconds.toFixed(1)} s; ` +
         `context ${m.nCtx} tokens${m.nCtx < m.requestedCtx ? ` (the model's trained context; ${m.requestedCtx} was asked for)` : ''}; ` +

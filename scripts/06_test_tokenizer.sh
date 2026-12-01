@@ -4,7 +4,8 @@
 #   * lossy streaming UTF-8 decoding against Python's decoder;
 #   * the committed Qwen3 fixture (tests/tokenizer/qwen3_fixture.jsonl.gz, 2,213 strings) on llama.cpp's
 #     Qwen2 vocabulary with Qwen3's added tokens laid over it (works offline, also in CI);
-#   * the tiny model's fixture, when scripts/02_build_reference.sh has written it;
+#   * the tiny models' fixtures (Qwen3's qwen2 and SmolLM's smollm pre-tokenizer), when
+#     scripts/02_build_reference.sh has written them;
 #   * every fetched chat model on its own GGUF vocabulary against the fixture of its tokenizer, when
 #     scripts/01_fetch_models.sh and 02_build_reference.sh have run (the phase 3 gate on Qwen3-0.6B).
 # Needs scripts/00_setup.sh (Zig, Node.js) and scripts/02_build_reference.sh (Python packages, llama.cpp);
@@ -46,6 +47,12 @@ vectors() {
   "$PY" "$BPL_ROOT/tools/reference/tok_vectors.py" "$@" "$out" > /dev/null
   echo "$key" > "$out.key"
 }
+# raw_flag MODEL.gguf: --raw when the model's tokenizer has no normaliser (smollm), so decoding must give the
+# text itself back rather than its NFC
+raw_flag() {
+  local pre; pre="$("$PY" -c "import sys; sys.path.insert(0, sys.argv[2] + '/gguf-py'); import gguf; print(gguf.GGUFReader(sys.argv[1]).fields['tokenizer.ggml.pre'].contents())" "$1" "$LLAMA_DIR")"
+  if [[ "$pre" == smollm ]]; then echo --raw; fi
+}
 # fixture_test LABEL VOCAB_BIN FIXTURE_BIN: native, then WebAssembly
 fixture_test() {
   "$EXE" fixture "$2" "$3" "$1"
@@ -68,16 +75,19 @@ vectors "$OUT/qwen3_overlay.vocab.bin" vocab "$LLAMA_DIR" "$LLAMA_DIR/models/ggm
 vectors "$OUT/qwen3_committed.fix.bin" fixture "$BPL_ROOT/tests/tokenizer/qwen3_fixture.jsonl.gz"
 fixture_test "qwen3 (committed fixture, Qwen2 vocabulary + Qwen3 added tokens)" "$OUT/qwen3_overlay.vocab.bin" "$OUT/qwen3_committed.fix.bin"
 
-# 5. Tiny model
-TINY_FIX="$BPL_ROOT/reference/tokenizer/tiny-qwen3/fixture.jsonl"
-TINY_GGUF="$BPL_ROOT/reference/tiny-qwen3/tiny-qwen3.gguf"
-if [[ -f "$TINY_FIX" && -f "$TINY_GGUF" ]]; then
-  vectors "$OUT/tiny-qwen3.vocab.bin" vocab "$LLAMA_DIR" "$TINY_GGUF"
-  vectors "$OUT/tiny-qwen3.fix.bin" fixture "$TINY_FIX"
-  fixture_test "tiny-qwen3" "$OUT/tiny-qwen3.vocab.bin" "$OUT/tiny-qwen3.fix.bin"
-else
-  echo "[06_test_tokenizer] tiny model fixture not built yet (bash $BPL_ROOT/scripts/02_build_reference.sh --tiny-only); skipped"
-fi
+# 5. Tiny models: Qwen3 (qwen2 pre-tokenizer) and SmolLM (smollm pre-tokenizer)
+for tiny in tiny-qwen3 tiny-smollm; do
+  TINY_FIX="$BPL_ROOT/reference/tokenizer/$tiny/fixture.jsonl"
+  TINY_GGUF="$BPL_ROOT/reference/$tiny/$tiny.gguf"
+  if [[ -f "$TINY_FIX" && -f "$TINY_GGUF" ]]; then
+    vectors "$OUT/$tiny.vocab.bin" vocab "$LLAMA_DIR" "$TINY_GGUF"
+    # shellcheck disable=SC2046
+    vectors "$OUT/$tiny.fix.bin" fixture "$TINY_FIX" $(raw_flag "$TINY_GGUF")
+    fixture_test "$tiny" "$OUT/$tiny.vocab.bin" "$OUT/$tiny.fix.bin"
+  else
+    echo "[06_test_tokenizer] $tiny fixture not built yet (bash $BPL_ROOT/scripts/02_build_reference.sh --tiny-only); skipped"
+  fi
+done
 
 # 6. Fetched chat models on their own vocabulary
 ran=0
@@ -88,7 +98,8 @@ while IFS='|' read -r mid gguf tokid; do
     continue
   fi
   vectors "$OUT/$mid.vocab.bin" vocab "$LLAMA_DIR" "$gguf"
-  vectors "$OUT/$tokid.fix.bin" fixture "$fix"
+  # shellcheck disable=SC2046
+  vectors "$OUT/$tokid.fix.bin" fixture "$fix" $(raw_flag "$gguf")
   fixture_test "$mid (model vocabulary)" "$OUT/$mid.vocab.bin" "$OUT/$tokid.fix.bin"
   ran=$((ran + 1))
 done < <(python3 - "$BPL_ROOT" <<'EOF'

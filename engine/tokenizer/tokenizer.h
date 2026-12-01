@@ -1,14 +1,17 @@
-// tokenizer.h - byte-level BPE tokenizer of the Qwen2 / Qwen3 family, freestanding (no libc, no
-// allocation: the caller provides all memory). It reproduces the Hugging Face tokenizer of these models:
+// tokenizer.h - byte-level BPE tokenizer of the Qwen2 / Qwen3 and SmolLM families, freestanding (no libc,
+// no allocation: the caller provides all memory). It reproduces the Hugging Face tokenizer of these models:
 //
 //   1. added tokens are cut out of the raw text first, leftmost-longest: CONTROL tokens (GGUF token type
 //      3) only when parse_special is set, USER_DEFINED tokens (type 4, such as <think>) always;
-//   2. every other segment is NFC-normalised (engine/tokenizer/unicode_tables.h);
-//   3. split by the Qwen2 pre-tokenizer pattern
+//   2. every other segment is pre-tokenized by the vocabulary's pre-type (tokenizer.ggml.pre):
+//      qwen2 (the default): NFC-normalised (engine/tokenizer/unicode_tables.h), then split by
 //        (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*
 //        |\s*[\r\n]+|\s+(?!\S)|\s+
+//      smollm: no normaliser; every \p{N} character becomes a piece of its own (the Digits pre-tokenizer
+//        with individual digits), and each run between them is split by the GPT-2 pattern
+//        's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
 //      with the character classes of the oracle's regular-expression engine;
-//   4. each piece's UTF-8 bytes are merged by rank (lowest rank first, leftmost on ties).
+//   3. each piece's UTF-8 bytes are merged by rank (lowest rank first, leftmost on ties).
 //
 // The vocabulary is given as GGUF stores it (tokenizer.ggml.tokens, .token_type, .merges): ordinary
 // tokens in the GPT-2 byte-to-character mapping, added tokens as raw text, merges as "left right".
@@ -50,6 +53,12 @@ size_t bpl_tok_mem_bytes(const bpl_vocab_src *v);
 int bpl_tok_init(void *mem, size_t mem_bytes, const bpl_vocab_src *v, bpl_tok **out);
 
 uint32_t bpl_tok_n_tokens(const bpl_tok *t);
+
+// The pre-tokenizer (step 2 above), after init: BPL_TOK_PRE_QWEN2 (the default) or BPL_TOK_PRE_SMOLLM.
+// BPL_E_RANGE for another value, BPL_E_STATE for an invalid tokenizer.
+#define BPL_TOK_PRE_QWEN2 0
+#define BPL_TOK_PRE_SMOLLM 1
+int bpl_tok_set_pre(bpl_tok *t, int pre);
 int32_t bpl_tok_type(const bpl_tok *t, int32_t id);           // 0 for an id out of range
 
 // The bytes a token stands for: raw UTF-8 text for added tokens, the unmapped bytes for ordinary ones

@@ -1,5 +1,5 @@
-// chat.mjs - the Qwen3 chat template and token sampling, with no browser or Node APIs (tested in Node by
-// tests/node/test_app_logic.mjs against the model's own Jinja template).
+// chat.mjs - the chat templates (Qwen3, SmolLM2) and token sampling, with no browser or Node APIs (tested
+// in Node by tests/node/test_app_logic.mjs against the models' own Jinja templates).
 
 export const IM_START = '<|im_start|>', IM_END = '<|im_end|>', END_OF_TEXT = '<|endoftext|>';
 
@@ -47,6 +47,40 @@ export function renderQwen3(messages, { thinking = true, keepEmptyThink = false 
   return out;
 }
 
+// The SmolLM2 template (tokenizer.chat_template of SmolLM2-135M/360M-Instruct): when the chat does not start
+// with a system message, a default one; then every message as <|im_start|>role\ncontent<|im_end|>\n, and
+// <|im_start|>assistant\n to answer. No reasoning block: SmolLM2 has no thinking mode.
+export const SMOLLM2_SYSTEM = 'You are a helpful AI assistant named SmolLM, trained by Hugging Face';
+export function renderSmolLM2(messages) {
+  const parts = [];
+  const sp = (t) => parts.push({ text: t, special: true });
+  const tx = (t) => parts.push({ text: t, special: false });
+  if (!messages.length || messages[0].role !== 'system') { sp(IM_START); tx('system\n' + SMOLLM2_SYSTEM); sp(IM_END); tx('\n'); }
+  for (const m of messages) {
+    if (!['system', 'user', 'assistant'].includes(m.role)) throw new Error(`unsupported role ${m.role}`);
+    sp(IM_START); tx(m.role + '\n' + m.content); sp(IM_END); tx('\n');
+  }
+  sp(IM_START); tx('assistant\n');
+  const out = [];
+  for (const p of parts) {
+    if (!p.special && out.length && !out[out.length - 1].special) out[out.length - 1].text += p.text;
+    else if (p.text) out.push({ ...p });
+  }
+  return out;
+}
+
+// The chat formats the app knows, chosen from the loaded file: Qwen3 files (architecture qwen3) and SmolLM2
+// files (architecture llama with the smollm pre-tokenizer). thinking: whether the model has a thinking mode.
+export const CHATS = {
+  qwen3: { render: (messages, o) => renderQwen3(messages, { thinking: !!o.thinking, keepEmptyThink: true }), thinking: true },
+  smollm2: { render: (messages) => renderSmolLM2(messages), thinking: false },
+};
+export function chatFormat(arch, pre) {
+  if (arch === 'qwen3') return 'qwen3';
+  if (arch === 'llama' && pre === 'smollm') return 'smollm2';
+  return null;
+}
+
 // Plain string form (what the parts spell), for tests and display.
 export const partsText = (parts) => parts.map((p) => p.text).join('');
 
@@ -56,6 +90,8 @@ export const QWEN3_SAMPLING = {
   thinking: { greedy: false, temperature: 0.6, topK: 20, topP: 0.95 },
   plain: { greedy: false, temperature: 0.7, topK: 20, topP: 0.8 },
 };
+// SmolLM2's model card: temperature 0.2, top-p 0.9 (top-k 50, the transformers default).
+export const SMOLLM2_SAMPLING = { greedy: false, temperature: 0.2, topK: 50, topP: 0.9 };
 
 export function argmax(logits) {
   let best = 0;

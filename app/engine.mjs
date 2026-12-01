@@ -69,7 +69,7 @@ export class Engine {
     try {
       return await this.loadModelSteps(source, opts, onProgress);
     } catch (e) {
-      if (this.pending) this.x.bpl_qwen3_destroy(this.pending);
+      if (this.pending) this.x.bpl_dense_destroy(this.pending);
       this.pending = 0; this.model = 0; this.gguf = 0; this.hp = null;
       this.release(mark);
       throw e;
@@ -106,11 +106,13 @@ export class Engine {
     }
     this.gguf = g;
     const ctxp = this.alloc(4, 4);
-    if (x.bpl_gguf_get_u32(g, this.cstr('qwen3.context_length'), ctxp) === 0) opts = { ...opts, nCtx: Math.min(opts.nCtx, this.dv.getUint32(ctxp, true)) };
+    // the trained context (<architecture>.context_length) caps the context asked for
+    for (const arch of ['qwen3', 'llama'])
+      if (x.bpl_gguf_get_u32(g, this.cstr(`${arch}.context_length`), ctxp) === 0) opts = { ...opts, nCtx: Math.min(opts.nCtx, this.dv.getUint32(ctxp, true)) };
     // plan and create
     const o = this.alloc(16, 8), whyp = this.alloc(4, 4), bytesp = this.alloc(8, 8);
     [opts.nCtx, opts.nBatch, opts.kvF16 ? 1 : 0, opts.policy].forEach((v, i) => this.dv.setUint32(o + 4 * i, v, true));
-    let rc = x.bpl_qwen3_plan(g, o, bytesp, whyp);
+    let rc = x.bpl_dense_plan(g, o, bytesp, whyp);
     if (rc) throw new EngineError(`model: ${this.str(this.dv.getUint32(whyp, true))}`);
     const bytes = this.u64at(bytesp, 'the model\'s memory plan');
     // admission: the whole model (weights, KV cache, work space) must fit the budget before any is reserved
@@ -121,32 +123,33 @@ export class Engine {
     if (needAll > 4294901760)
       throw new EngineError(`this model with a context of ${opts.nCtx} tokens needs about ${(needAll / 2 ** 20).toFixed(0)} MiB, more than a browser tab can address (4 GiB). Choose a shorter context.`);
     const mem = this.alloc(bytes, 64), mp = this.alloc(4, 4);
-    rc = x.bpl_qwen3_create(mem, BigInt(bytes), g, o, mp, whyp);
+    rc = x.bpl_dense_create(mem, BigInt(bytes), g, o, mp, whyp);
     if (rc) throw new EngineError(`model: ${this.str(this.dv.getUint32(whyp, true))}`);
     const m = this.dv.getUint32(mp, true);
     this.pending = m;
     // stream every weight through the staging buffer
-    const sbp = this.alloc(4, 4), stage = x.bpl_qwen3_stage(m, sbp), sb = this.dv.getUint32(sbp, true);
+    const sbp = this.alloc(4, 4), stage = x.bpl_dense_stage(m, sbp), sb = this.dv.getUint32(sbp, true);
     const offp = this.alloc(8, 8), nbp = this.alloc(8, 8), namep = this.alloc(4, 4);
-    const nw = x.bpl_qwen3_n_weights(m);
+    const nw = x.bpl_dense_n_weights(m);
     let total = 0, done = 0;
-    for (let i = 0; i < nw; i++) { x.bpl_qwen3_weight(m, i, offp, nbp, namep); total += this.u64at(nbp, 'a weight size'); }
+    for (let i = 0; i < nw; i++) { x.bpl_dense_weight(m, i, offp, nbp, namep); total += this.u64at(nbp, 'a weight size'); }
     for (let i = 0; i < nw; i++) {
-      x.bpl_qwen3_weight(m, i, offp, nbp, namep);
+      x.bpl_dense_weight(m, i, offp, nbp, namep);
       const off = this.u64at(offp, 'a weight offset'), nb = this.u64at(nbp, 'a weight size');
       for (let d = 0; d < nb;) {
         const k = Math.min(sb, nb - d);
         this.u8.set(await read(off + d, k), stage);
-        rc = x.bpl_qwen3_ingest(m, i, k);
+        rc = x.bpl_dense_ingest(m, i, k);
         if (rc) throw new EngineError(`loading ${this.str(this.dv.getUint32(namep, true))} failed (status ${rc})`);
         d += k; done += k;
       }
       await onProgress(done, total);   // may throw to cancel the load
     }
-    if (!x.bpl_qwen3_ready(m)) throw new EngineError('model incomplete after loading every weight');
+    if (!x.bpl_dense_ready(m)) throw new EngineError('model incomplete after loading every weight');
     this.model = m; this.pending = 0;
-    const hp = x.bpl_qwen3_hp(m), u = (k) => this.dv.getUint32(hp + 4 * k, true);
-    this.hp = { nEmbd: u(0), nLayer: u(1), nHead: u(2), nHeadKv: u(3), headDim: u(4), nFf: u(5), nVocab: u(6), nCtxTrain: u(7), tied: u(8), nCtx: opts.nCtx };
+    const hp = x.bpl_dense_hp(m), u = (k) => this.dv.getUint32(hp + 4 * k, true);
+    this.hp = { nEmbd: u(0), nLayer: u(1), nHead: u(2), nHeadKv: u(3), headDim: u(4), nFf: u(5), nVocab: u(6), nCtxTrain: u(7), tied: u(8),
+      arch: u(11) === 1 ? 'llama' : 'qwen3', nCtx: opts.nCtx };
     this.opts = opts;
     this.ioMark = this.mark();
     return this.hp;
@@ -160,7 +163,7 @@ export class Engine {
       new Int32Array(this.mem.buffer, tp, tokens.length).set(tokens);
       const rows = allRows ? tokens.length : 1;
       const lp = this.alloc(4 * rows * V, 64);
-      const rc = x.bpl_qwen3_eval(this.model, tp, tokens.length, pos0, lp, allRows ? 1 : 0);
+      const rc = x.bpl_dense_eval(this.model, tp, tokens.length, pos0, lp, allRows ? 1 : 0);
       if (rc) throw new EngineError(`eval failed (status ${rc})`);
       return new Float32Array(this.mem.buffer.slice(lp, lp + 4 * rows * V));
     } finally { this.release(m0); }
@@ -188,8 +191,26 @@ export class Engine {
     const rc = x.bpl_tok_init(tm, tb, src, tp);
     if (rc) throw new EngineError(`tokenizer init failed (status ${rc})`);
     this.tok = this.dv.getUint32(tp, true);
+    // the pre-tokenizer named by the file (tokenizer.ggml.pre): qwen2 (Qwen3) or smollm (SmolLM2)
+    const model = this.ggufStr('tokenizer.ggml.model'), pre = this.ggufStr('tokenizer.ggml.pre');
+    const PRE = { qwen2: 0, smollm: 1 };
+    if (model !== 'gpt2') throw new EngineError(`this model's tokenizer (${model}) is not byte-level BPE (gpt2)`);
+    if (!(pre in PRE)) throw new EngineError(`this model's pre-tokenizer (${pre}) is not one the engine implements (${Object.keys(PRE).join(', ')})`);
+    if (x.bpl_tok_set_pre(this.tok, PRE[pre])) throw new EngineError('cannot set the pre-tokenizer');
+    this.pre = pre;
     this.decBuf = { st: this.alloc(8, 4), bp: this.alloc(4, 4), lp: this.alloc(4, 4), out: this.alloc(4096, 8) };
     this.ioMark = this.mark();
+  }
+
+  // A string from the GGUF metadata, or null when the key is absent.
+  ggufStr(key) {
+    const m0 = this.mark();
+    try {
+      const sp = this.alloc(4, 4), np = this.alloc(8, 8);
+      if (this.x.bpl_gguf_get_str(this.gguf, this.cstr(key), sp, np)) return null;
+      const p = this.dv.getUint32(sp, true), n = this.u64at(np, key);
+      return dec.decode(this.u8.slice(p, p + n));
+    } finally { this.release(m0); }
   }
 
   // The id of an added token (such as <|im_end|>) with exactly this text, or -1.

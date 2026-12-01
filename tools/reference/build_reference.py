@@ -14,6 +14,7 @@ For each model, into reference/<id>/:
   layers/<prompt>.layers.bin  llama.cpp's output of every sub-layer and the residual after it (bpl_reference layers)
   layers/<prompt>.json      layer-local comparison (the strict cross-check, gated)
   summary.json              versions, machine, quantiser policy, prompts, generated text, all metrics
+  chat_template.jinja       the file's tokenizer.chat_template (fetched models only), for the app's template test
   steps/<step>.json         one manifest per step (see below)
 and, per tokenizer, into reference/tokenizer/<tokenizer id>/:
   corpus.tsv, corpus_nfc.tsv, hf.tsv (oracle ids), llama_<model>.tsv, llama_nfc_<model>.tsv,
@@ -126,18 +127,26 @@ def main():
         os.makedirs(os.path.join(tdir, "steps"), exist_ok=True)
         path = os.path.join(tdir, "tiny-qwen3.gguf")
         tokj = path.removesuffix(".gguf") + ".tokenizer.json"
-        step(os.path.join(tdir, "steps"), "write_tiny_model", {}, [script("make_tiny_qwen3.py")], [path, tokj],
-             lambda: run([py, script("make_tiny_qwen3.py"), a.llama_dir, path]))
+        step(os.path.join(tdir, "steps"), "write_tiny_model", {}, [script("make_tiny_model.py")], [path, tokj],
+             lambda: run([py, script("make_tiny_model.py"), a.llama_dir, path]))
         jobs.append(("tiny-qwen3", path, tokj, "tiny-qwen3"))
         # The same architecture at width 256 quantised by llama.cpp to Q4_K_M, so the k-quant (Q8_K) path is
         # covered offline too.
         kdir = os.path.join(root, "reference", "tiny-qwen3-k")
         os.makedirs(os.path.join(kdir, "steps"), exist_ok=True)
         kf32, kpath = os.path.join(kdir, "tiny-qwen3-k-f32.gguf"), os.path.join(kdir, "tiny-qwen3-k.gguf")
-        step(os.path.join(kdir, "steps"), "write_tiny_k_model", {"bpl_reference": tool["bpl_reference"]}, [script("make_tiny_qwen3.py")], [kf32, kpath],
-             lambda: (run([py, script("make_tiny_qwen3.py"), a.llama_dir, kf32, "--width", "256", "--f32"]),
+        step(os.path.join(kdir, "steps"), "write_tiny_k_model", {"bpl_reference": tool["bpl_reference"]}, [script("make_tiny_model.py")], [kf32, kpath],
+             lambda: (run([py, script("make_tiny_model.py"), a.llama_dir, kf32, "--width", "256", "--f32"]),
                       run([a.bin, "quantize", "--in", kf32, "--out", kpath, "--ftype", "q4_k_m"])))
         jobs.append(("tiny-qwen3-k", kpath, tokj, "tiny-qwen3"))
+        # The Llama layout of SmolLM2 (no QK-Norm, NORM RoPE, the smollm pre-tokenizer), Q8_0.
+        sdir_ = os.path.join(root, "reference", "tiny-smollm")
+        os.makedirs(os.path.join(sdir_, "steps"), exist_ok=True)
+        spath = os.path.join(sdir_, "tiny-smollm.gguf")
+        stokj = spath.removesuffix(".gguf") + ".tokenizer.json"
+        step(os.path.join(sdir_, "steps"), "write_tiny_model", {}, [script("make_tiny_model.py")], [spath, stokj],
+             lambda: run([py, script("make_tiny_model.py"), a.llama_dir, spath, "--arch", "llama"]))
+        jobs.append(("tiny-smollm", spath, stokj, "tiny-smollm"))
     wanted = [s for s in a.models.split(",") if s] or ([] if a.tiny else [m["id"] for m in cfg["models"] if m["enabled"] and m["role"] == "chat"])
     for mid in wanted:
         m = by_id.get(mid) or sys.exit(f"unknown model id {mid}")
@@ -153,11 +162,14 @@ def main():
         if m.get("tokenizer"):
             tm = by_id[m["tokenizer"]]
             tok = os.path.join(root, "models", m["tokenizer"], "tokenizer.json")
-            tpin = next(x["sha256"] for x in tm["files"] if x["path"] == "tokenizer.json")
-            if not os.path.exists(tok) or sha_file(tok) != tpin:
+            from fetch_models import pin_of, digest
+            kind, tpin = pin_of(next(x for x in tm["files"] if x["path"] == "tokenizer.json"))
+            if not os.path.exists(tok) or digest(tok, kind) != tpin:
                 sys.exit(f"{mid}: tokenizer {tok} is missing or not the pinned file. Run: bash {root}/scripts/01_fetch_models.sh --only {m['tokenizer']}")
         jobs.append((mid, path, tok, m.get("tokenizer") or mid))
 
+    # the chat template of a model's family (config/models.json "family"; the tiny models by name)
+    family_of = lambda mid: "smollm2" if mid == "tiny-smollm" else by_id[mid].get("family", "qwen3") if mid in by_id else "qwen3"  # noqa: E731
     for mid, path, tok, tok_id in jobs:
         print(f"[reference] {mid}")
         out = os.path.join(root, "reference", mid)
@@ -171,16 +183,37 @@ def main():
         step(sdir, "gguf_inventory", minp, [script("gguf_inventory.py")], [inv],
              lambda: run([py, script("gguf_inventory.py"), a.llama_dir, path, inv], gate=True))
 
+        # the chat template stored in the file (tokenizer.chat_template), for the app's template test
+        # (tests/node/test_app_logic.mjs); the tiny models have none
+        if not mid.startswith("tiny-"):
+            tplf = os.path.join(out, "chat_template.jinja")
+
+            def save_template(tplf=tplf, path=path):
+                sys.path.insert(0, os.path.join(a.llama_dir, "gguf-py"))
+                import gguf
+                f = gguf.GGUFReader(path).fields.get("tokenizer.chat_template")
+                if f is None:
+                    raise GateFailure("the file has no tokenizer.chat_template")
+                open(tplf, "w", encoding="utf-8").write(f.contents())
+            step(sdir, "chat_template", minp, [], [tplf], save_template)
+
         ptsv = os.path.join(out, "prompts.tsv")
         names, lines = [], []
+        fam = family_of(mid)
+        template = pcfg["family_chat_templates"].get(fam, pcfg["chat_template"])
         for p in pcfg["prompts"]:
-            text = pcfg["chat_template"].replace("{text}", p["text"]) if p["chat"] else p["text"]
+            text = template.replace("{text}", p["text"]) if p["chat"] else p["text"]
             lines.append(f"{p['name']}\t{1 if p['chat'] else 0}\t0\t{text.encode().hex()}\n")
             names.append(p["name"])
         open(ptsv, "w").write("".join(lines))
         first = os.path.join(out, "first_prompt.tsv")
         open(first, "w").write(lines[0])
-        pinp = {**minp, "prompts": hashlib.sha256(json.dumps(pcfg, sort_keys=True).encode()).hexdigest(), "threads": a.threads}
+        # the prompts as this model sees them: Qwen3's key is that of the prompts file without the other
+        # families' templates, so adding a family does not redo the Qwen3 runs
+        pkey = {k: v for k, v in pcfg.items() if k != "family_chat_templates"}
+        if fam in pcfg["family_chat_templates"]:
+            pkey["chat_template"] = template
+        pinp = {**minp, "prompts": hashlib.sha256(json.dumps(pkey, sort_keys=True).encode()).hexdigest(), "threads": a.threads}
         gen = [a.bin, "generate", "--model", path, "--steps", str(pcfg["steps"]), "--full", str(pcfg["full_logit_rows"]),
                "--topk", str(pcfg["topk"]), "--threads", str(a.threads)]
         bins = lambda d, ns: [os.path.join(out, d, n + ".bin") for n in ns]  # noqa: E731
@@ -204,7 +237,7 @@ def main():
                 if os.path.exists(lj):
                     os.remove(lj)
                 try:
-                    run([py, script("qwen3_layers.py"), a.llama_dir, path, lb, bin_n, lj, "--policy", policy], gate=True)
+                    run([py, script("dense_layers.py"), a.llama_dir, path, lb, bin_n, lj, "--policy", policy], gate=True)
                 finally:
                     if os.path.exists(lj):
                         rep = json.load(open(lj))
@@ -215,7 +248,7 @@ def main():
                               f"| stages max {em['stage_max']:.2e} ({em['worst_stage']}) "
                               f"| without activation quantisation max {un['max']:.2e} ({un['worst_sublayer']})")
             step(sdir, f"layer_local_{n}", {**minp, "layers": sha_file(lb), "llama_output": sha_file(bin_n), "policy": policy},
-                 [script("qwen3_layers.py"), script("qwen3_model.py"), script("ggml_emul.py"), script("refbin.py")], [lj], layer_local)
+                 [script("dense_layers.py"), script("dense_model.py"), script("ggml_emul.py"), script("refbin.py")], [lj], layer_local)
         for n in names:
             bin_n = os.path.join(out, "batch", n + ".bin")
             if not os.path.exists(bin_n):
@@ -226,7 +259,7 @@ def main():
                 if os.path.exists(rj):
                     os.remove(rj)
                 try:
-                    run([py, script("qwen3_numpy.py"), a.llama_dir, path, bin_n, npy, "--report", rj, "--policy", policy], gate=True)
+                    run([py, script("dense_numpy.py"), a.llama_dir, path, bin_n, npy, "--report", rj, "--policy", policy], gate=True)
                 finally:
                     if os.path.exists(rj):
                         rep = json.load(open(rj))
@@ -235,7 +268,7 @@ def main():
                               f"greedy {ex['greedy_agreement']:.3f} | emulated rel L2 {em['max_rel_l2']:.4f} cos {em['min_cosine']:.5f} "
                               f"greedy {em['greedy_agreement']:.3f}")
             step(sdir, f"float64_reference_{n}", {**minp, "llama_output": sha_file(bin_n), "policy": policy},
-                 [script("qwen3_numpy.py"), script("qwen3_model.py"), script("ggml_emul.py"), script("refbin.py")],
+                 [script("dense_numpy.py"), script("dense_model.py"), script("ggml_emul.py"), script("refbin.py")],
                  [npy, npy.removesuffix(".npy") + "_q8emu.npy", rj], deq)
         bin_k = os.path.join(out, "kv_f16", names[0] + ".bin")
         if os.path.exists(bin_k):
@@ -244,11 +277,11 @@ def main():
             def deq_kv(npy=npy, rj=rj):
                 if os.path.exists(rj):
                     os.remove(rj)
-                run([py, script("qwen3_numpy.py"), a.llama_dir, path, bin_k, npy, "--report", rj, "--policy", policy, "--kv-f16"], gate=True)
+                run([py, script("dense_numpy.py"), a.llama_dir, path, bin_k, npy, "--report", rj, "--policy", policy, "--kv-f16"], gate=True)
                 em = json.load(open(rj))["emulated"]
                 print(f"    {names[0]} (fp16 KV): whole model (reported): emulated rel L2 {em['max_rel_l2']:.4f} cos {em['min_cosine']:.5f}")
             step(sdir, f"float64_reference_kv_f16_{names[0]}", {**minp, "llama_output": sha_file(bin_k), "policy": policy},
-                 [script("qwen3_numpy.py"), script("qwen3_model.py"), script("ggml_emul.py"), script("refbin.py")],
+                 [script("dense_numpy.py"), script("dense_model.py"), script("ggml_emul.py"), script("refbin.py")],
                  [npy, npy.removesuffix(".npy") + "_q8emu.npy", rj], deq_kv)
 
         tdir = os.path.join(root, "reference", "tokenizer", tok_id)

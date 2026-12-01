@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Gates for the engine's whole-model runs (tests/native/test_qwen3.c generate) against llama.cpp.
+"""Gates for the engine's whole-model runs (tests/native/test_dense.c generate) against llama.cpp.
 
-  check_qwen3_generate.py RESULT.json DEQ.json [--same-as OTHER_RESULT.json LABEL]    exit code 1 if a gate fails
+  check_generate.py RESULT.json DEQ.json [--same-as OTHER_RESULT.json LABEL]    exit code 1 if a gate fails
 
 DEQ.json is the reference pipeline's whole-model comparison for the same prompt (reference/<id>/deq/):
-how far the independent float64 Qwen3, with llama.cpp's activation quantisation emulated, lands from
+how far the independent float64 model, with llama.cpp's activation quantisation emulated, lands from
 llama.cpp. Over 28 layers a last-bit difference in a float32 sum flips a quantised activation now and
 then, and the flips grow, so any implementation that does not repeat llama.cpp's float32 summation order
 exactly ends up at a prompt-dependent distance from it; the engine's scalar and SIMD builds, which differ

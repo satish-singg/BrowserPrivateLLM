@@ -1,7 +1,7 @@
 // test_engine_wasm.mjs - the whole engine as WebAssembly (build/engine_<build>.wasm, driven by
-// app/engine.mjs) against llama.cpp's reference run, in the same form as tests/native/test_qwen3.c generate:
+// app/engine.mjs) against llama.cpp's reference run, in the same form as tests/native/test_dense.c generate:
 // teacher-forced logits on every recorded row and free-running greedy decoding, written as JSON for
-// tools/reference/check_qwen3_generate.py (including the FNV-1a hash of the teacher-forced logits, so the
+// tools/reference/check_generate.py (including the FNV-1a hash of the teacher-forced logits, so the
 // scalar build can be required bit-identical to native).
 //   node tests/node/test_engine_wasm.mjs BUILD MODEL.gguf REF.bin POLICY KV(f32|f16) PREFILL(batch|single) OUT.json
 import fs from 'node:fs';
@@ -29,7 +29,7 @@ function readBplr(p) {
   return { nVocab, nPrompt, nGen, rows, prompt, gen, topIds, topVal, fullRows, full };
 }
 
-// FNV-1a 64 over bytes, in 32-bit halves (as tests/native/test_qwen3.c computes it)
+// FNV-1a 64 over bytes, in 32-bit halves (as tests/native/test_dense.c computes it)
 function fnv64(u8) {
   let lo = 0x84222325, hi = 0xcbf29ce4;
   for (let i = 0; i < u8.length; i++) {
@@ -99,7 +99,7 @@ for (let i = 0; i < r.rows; i++) {
   const ours = lg.subarray(i * V, (i + 1) * V);
   const top = argmax(ours), lt = r.topIds[i][0], tk = r.topIds[i].length;
   const row = { top1_ours: top, top1_llama: lt, llama_margin: tk > 1 ? r.topVal[i][0] - r.topVal[i][1] : 1e9, llama_gap: 0, ours_gap: ours[top] - ours[lt] };
-  if (top !== lt) {   // as in tests/native/test_qwen3.c
+  if (top !== lt) {   // as in tests/native/test_dense.c
     if (i < r.fullRows) row.llama_gap = r.full[i * V + lt] - r.full[i * V + top];
     else {
       row.llama_gap = r.topVal[i][0] - r.topVal[i][tk - 1];

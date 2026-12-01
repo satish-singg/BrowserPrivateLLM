@@ -27,13 +27,13 @@ function put(bytes) { const p = alloc(bytes.length); u8().set(bytes, p); return 
 // ---- vocabulary
 const vb = fs.readFileSync(vocabPath);
 const v = new DataView(vb.buffer, vb.byteOffset, vb.byteLength);
-if (vb.toString('latin1', 0, 4) !== 'BPLV' || v.getUint32(4, true) !== 1) throw new Error(`${vocabPath}: not BPLV v1`);
-const nTok = v.getUint32(8, true), nMerge = v.getUint32(12, true);
-let o = 16;
+if (vb.toString('latin1', 0, 4) !== 'BPLV' || v.getUint32(4, true) !== 2) throw new Error(`${vocabPath}: not BPLV v2`);
+const nTok = v.getUint32(8, true), nMerge = v.getUint32(12, true), pre = v.getUint32(16, true);
+let o = 20;
 const tokOff = vb.subarray(o, o += 4 * (nTok + 1));
 const types = vb.subarray(o, o += 4 * nTok);
 const mergeOff = vb.subarray(o, o += 4 * (nMerge + 1));
-const textLen = v.getUint32(16 + 4 * nTok, true), mergeLen = v.getUint32(16 + 4 * (nTok + 1) + 4 * nTok + 4 * nMerge, true);
+const textLen = v.getUint32(20 + 4 * nTok, true), mergeLen = v.getUint32(20 + 4 * (nTok + 1) + 4 * nTok + 4 * nMerge, true);
 const tokText = vb.subarray(o, o += textLen), mergeText = vb.subarray(o, o += mergeLen);
 const src = alloc(28), pTokText = put(tokText), pTokOff = put(tokOff), pTypes = put(types), pMergeText = put(mergeText), pMergeOff = put(mergeOff);
 for (const [i, val] of [nTok, pTokText, pTokOff, pTypes, nMerge, pMergeText, pMergeOff].entries()) dv().setUint32(src + 4 * i, val, true);
@@ -44,6 +44,7 @@ const t0 = performance.now();
 const rc = ex.bpl_tok_init(tokMem, memBytes, src, outTok);
 if (rc !== 0) throw new Error(`bpl_tok_init failed (${rc})`);
 const tok = dv().getUint32(outTok, true);
+if (ex.bpl_tok_set_pre(tok, pre) !== 0) throw new Error(`pre-tokenizer ${pre} refused`);
 console.log(`vocab ${vocabPath}: ${nTok} tokens, ${nMerge} merges, ${(memBytes / 1048576).toFixed(1)} MiB, init ${(performance.now() - t0).toFixed(0)} ms (WebAssembly)`);
 
 // ---- fixture

@@ -1,13 +1,13 @@
-// test_qwen3.c - the Qwen3 runtime against llama.cpp's reference data (reference/<model id>/).
-//   test_qwen3 check    MODEL.gguf      exit 0 if the runtime supports the model, else 3 and the reason
-//   test_qwen3 robust   TINY.gguf       hostile metadata, a context above the trained one, a non-finite
+// test_dense.c - the Qwen3 runtime against llama.cpp's reference data (reference/<model id>/).
+//   test_dense check    MODEL.gguf      exit 0 if the runtime supports the model, else 3 and the reason
+//   test_dense robust   TINY.gguf       hostile metadata, a context above the trained one, a non-finite
 //                                       weight or block scale, stale and invalid handles: all refused safely
-//   test_qwen3 layers   MODEL.gguf LAYERS.bin BATCH.bin POLICY
+//   test_dense layers   MODEL.gguf LAYERS.bin BATCH.bin POLICY
 //       every sub-layer of the engine on llama.cpp's own input to it (layer-local), as
-//       tools/reference/qwen3_layers.py does for the float64 reference; exit 1 outside the bounds
-//   test_qwen3 generate MODEL.gguf REF.bin POLICY KV(f32|f16) PREFILL(batch|single) OUT.json
+//       tools/reference/dense_layers.py does for the float64 reference; exit 1 outside the bounds
+//   test_dense generate MODEL.gguf REF.bin POLICY KV(f32|f16) PREFILL(batch|single) OUT.json
 //       teacher-forced logits on every row llama.cpp recorded, and free-running greedy decoding;
-//       metrics written to OUT.json (gates in tools/reference/check_qwen3_generate.py)
+//       metrics written to OUT.json (gates in tools/reference/check_generate.py)
 // POLICY: ggml_ref | x86 | arm (from the reference run's summary.json).
 #include <math.h>
 #include <stdio.h>
@@ -18,7 +18,7 @@
 #include "../../engine/gguf/gguf.h"
 #include "../../engine/kernels/q8_0.h"
 #include "../../engine/kernels/status.h"
-#include "../../engine/runtime/qwen3.h"
+#include "../../engine/runtime/dense.h"
 
 static double now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; }
 static void die(const char *a, const char *b) { fprintf(stderr, "%s%s\n", a, b ? b : ""); exit(2); }
@@ -42,7 +42,7 @@ static int policy_of(const char *s) {
 }
 
 // Load a model: GGUF header read incrementally, then every weight streamed through the staging buffer.
-static bpl_qwen3 *load(const char *path, bpl_qwen3_opts *o) {
+static bpl_dense *load(const char *path, bpl_dense_opts *o) {
     FILE *f = fopen(path, "rb");
     if (!f) die("cannot open ", path);
     fseek(f, 0, SEEK_END); uint64_t size = (uint64_t) ftell(f); fseek(f, 0, SEEK_SET);
@@ -59,29 +59,29 @@ static bpl_qwen3 *load(const char *path, bpl_qwen3_opts *o) {
     }
     if (rc) die("GGUF: ", bpl_gguf_error(&g));
     uint64_t bytes; const char *why = 0;
-    if ((rc = bpl_qwen3_plan(&g, o, &bytes, &why))) die("model: ", why);
+    if ((rc = bpl_dense_plan(&g, o, &bytes, &why))) die("model: ", why);
     uint8_t *mem = amalloc(bytes);
     bpl_arena_set(mem, bytes);
-    bpl_qwen3 *m;
-    if ((rc = bpl_qwen3_create(mem, bytes, &g, o, &m, &why))) die("model: ", why);
+    bpl_dense *m;
+    if ((rc = bpl_dense_create(mem, bytes, &g, o, &m, &why))) die("model: ", why);
     double t0 = now();
-    uint32_t sb; uint8_t *stage = bpl_qwen3_stage(m, &sb);
+    uint32_t sb; uint8_t *stage = bpl_dense_stage(m, &sb);
     uint64_t total = 0;
-    for (uint32_t i = 0; i < bpl_qwen3_n_weights(m); i++) {
+    for (uint32_t i = 0; i < bpl_dense_n_weights(m); i++) {
         uint64_t off, nb; const char *name;
-        bpl_qwen3_weight(m, i, &off, &nb, &name);
+        bpl_dense_weight(m, i, &off, &nb, &name);
         fseek(f, (long) off, SEEK_SET);
         for (uint64_t done = 0; done < nb;) {
             uint32_t k = nb - done < sb - 7 ? (uint32_t) (nb - done) : sb - 7;   // odd chunk sizes exercise carried blocks
             if (fread(stage, 1, k, f) != k) die("short read in ", name);
-            if ((rc = bpl_qwen3_ingest(m, i, k))) { fprintf(stderr, "ingest %s failed (%d)\n", name, rc); exit(1); }
+            if ((rc = bpl_dense_ingest(m, i, k))) { fprintf(stderr, "ingest %s failed (%d)\n", name, rc); exit(1); }
             done += k;
         }
         total += nb;
     }
     fclose(f);
-    if (!bpl_qwen3_ready(m)) die("model not ready after ingesting every weight", 0);
-    const bpl_qwen3_hparams *hp = bpl_qwen3_hp(m);
+    if (!bpl_dense_ready(m)) die("model not ready after ingesting every weight", 0);
+    const bpl_dense_hparams *hp = bpl_dense_hp(m);
     fprintf(stderr, "loaded %s: %u layers, width %u, %u/%u heads of %u, FF %u, vocabulary %u, %s head; %.0f MiB of weights in %.1f s\n",
             path, hp->n_layer, hp->n_embd, hp->n_head, hp->n_head_kv, hp->head_dim, hp->n_ff, hp->n_vocab, hp->tied ? "tied" : "separate",
             total / 1048576.0, now() - t0);
@@ -156,9 +156,9 @@ static int run_layers(const char *model, const char *layers, const char *batch, 
     bplr ref = read_bplr(batch);
     if (ref.n_prompt != n || memcmp(ref.prompt, tokens, 4 * (size_t) n)) die("the layers and batch files used different prompts", 0);
 
-    bpl_qwen3_opts opt = {(uint32_t) n, (uint32_t) n, 0, (uint32_t) policy_of(pol)};
-    bpl_qwen3 *m = load(model, &opt);
-    const bpl_qwen3_hparams *hp = bpl_qwen3_hp(m);
+    bpl_dense_opts opt = {(uint32_t) n, (uint32_t) n, 0, (uint32_t) policy_of(pol)};
+    bpl_dense *m = load(model, &opt);
+    const bpl_dense_hparams *hp = bpl_dense_hp(m);
     if (hp->n_embd != D || hp->n_layer != L || hp->n_head * hp->head_dim != NQ || hp->n_ff != NFF) die("the layers file does not match the model", 0);
     float *emb = malloc(4 * (size_t) n * D), *core = malloc(4 * (size_t) n * (NQ > NFF ? NQ : NFF)), *out = malloc(4 * (size_t) n * D);
     float *logits = malloc(4 * (size_t) n * hp->n_vocab);
@@ -166,26 +166,26 @@ static int run_layers(const char *model, const char *layers, const char *batch, 
     int ns = 0, rc;
     char (*names)[32] = malloc(32 * (6 * (size_t) L + 3));
     double t0 = now();
-    if ((rc = bpl_qwen3_embed(m, tokens, (uint32_t) n, emb))) die("embed failed", 0);
+    if ((rc = bpl_dense_embed(m, tokens, (uint32_t) n, emb))) die("embed failed", 0);
     // the embedding is exact: our rows plus llama.cpp's attention output give llama.cpp's ffn_inp-0 bit for bit
     int emb_exact = 1;
     for (size_t i = 0; i < (size_t) n * D; i++) if (emb[i] + aout[0][i] != finp[0][i]) { emb_exact = 0; break; }
     for (uint32_t il = 0; il < L; il++) {
         const float *xin = il == 0 ? emb : lout[il - 1];
-        if ((rc = bpl_qwen3_attention(m, il, xin, (uint32_t) n, 0, core, out))) die("attention failed", 0);
+        if ((rc = bpl_dense_attention(m, il, xin, (uint32_t) n, 0, core, out))) die("attention failed", 0);
         snprintf(names[ns], 32, "attention-%u", il); subs[ns] = compare(names[ns], 0, out, aout[il], n, D); ns++;
         snprintf(names[ns], 32, "attention-core-%u", il); subs[ns] = compare(names[ns], 1, core, kqv[il], n, NQ); ns++;
-        if ((rc = bpl_qwen3_project(m, il, 0, kqv[il], (uint32_t) n, out))) die("projection failed", 0);
+        if ((rc = bpl_dense_project(m, il, 0, kqv[il], (uint32_t) n, out))) die("projection failed", 0);
         snprintf(names[ns], 32, "attention-proj-%u", il); subs[ns] = compare(names[ns], 1, out, aout[il], n, D); ns++;
-        if ((rc = bpl_qwen3_ffn(m, il, finp[il], (uint32_t) n, core, out))) die("ffn failed", 0);
+        if ((rc = bpl_dense_ffn(m, il, finp[il], (uint32_t) n, core, out))) die("ffn failed", 0);
         snprintf(names[ns], 32, "ffn-%u", il); subs[ns] = compare(names[ns], 0, out, fout[il], n, D); ns++;
         snprintf(names[ns], 32, "ffn-core-%u", il); subs[ns] = compare(names[ns], 1, core, swi[il], n, NFF); ns++;
-        if ((rc = bpl_qwen3_project(m, il, 1, swi[il], (uint32_t) n, out))) die("projection failed", 0);
+        if ((rc = bpl_dense_project(m, il, 1, swi[il], (uint32_t) n, out))) die("projection failed", 0);
         snprintf(names[ns], 32, "ffn-proj-%u", il); subs[ns] = compare(names[ns], 1, out, fout[il], n, D); ns++;
     }
-    if ((rc = bpl_qwen3_final_norm(m, lout[L - 1], (uint32_t) n, out))) die("final norm failed", 0);
+    if ((rc = bpl_dense_final_norm(m, lout[L - 1], (uint32_t) n, out))) die("final norm failed", 0);
     subs[ns++] = compare("final_norm", 1, out, rnorm, n, D);
-    if ((rc = bpl_qwen3_lm_head(m, rnorm, (uint32_t) n, logits))) die("LM head failed", 0);
+    if ((rc = bpl_dense_lm_head(m, rnorm, (uint32_t) n, logits))) die("LM head failed", 0);
     subs[ns++] = compare("lm_head", 1, logits, ref.full, n, hp->n_vocab);
     sub ws = {0}, wt = {0};
     double medmax = 0; const char *medname = "";
@@ -218,9 +218,9 @@ static double kl_row(const float *p_logits, const float *q_logits, int n) {   //
 static int run_generate(const char *model, const char *refp, const char *pol, const char *kv, const char *prefill, const char *outp) {
     bplr r = read_bplr(refp);
     const int single = !strcmp(prefill, "single");
-    bpl_qwen3_opts opt = {(uint32_t) (r.n_prompt + r.n_gen + 8), single ? 1u : 64u, (uint32_t) !strcmp(kv, "f16"), (uint32_t) policy_of(pol)};
-    bpl_qwen3 *m = load(model, &opt);
-    const int V = (int) bpl_qwen3_hp(m)->n_vocab;
+    bpl_dense_opts opt = {(uint32_t) (r.n_prompt + r.n_gen + 8), single ? 1u : 64u, (uint32_t) !strcmp(kv, "f16"), (uint32_t) policy_of(pol)};
+    bpl_dense *m = load(model, &opt);
+    const int V = (int) bpl_dense_hp(m)->n_vocab;
     if (V != r.n_vocab) die("vocabulary size differs from the reference", 0);
     // teacher forcing: prompt + llama.cpp's generated tokens, logits on every row
     int32_t *seq = malloc(4 * (size_t) (r.rows + 1));
@@ -228,7 +228,7 @@ static int run_generate(const char *model, const char *refp, const char *pol, co
     memcpy(seq + r.n_prompt, r.gen, 4 * (size_t) (r.n_gen > 0 ? r.n_gen - 1 : 0));
     float *lg = malloc(4 * (size_t) r.rows * V);
     double t0 = now();
-    if (bpl_qwen3_eval(m, seq, (uint32_t) r.rows, 0, lg, 1)) die("eval failed", 0);
+    if (bpl_dense_eval(m, seq, (uint32_t) r.rows, 0, lg, 1)) die("eval failed", 0);
     double t_tf = now() - t0;
     if (getenv("BPL_DUMP_LOGITS")) { FILE *df = fopen(getenv("BPL_DUMP_LOGITS"), "wb"); fwrite(lg, 4, (size_t) r.rows * V, df); fclose(df); }
     uint64_t hash = 0xcbf29ce484222325ull;              // FNV-1a over every teacher-forced logit's bits
@@ -265,13 +265,13 @@ static int run_generate(const char *model, const char *refp, const char *pol, co
     }
     // free-running greedy decoding from the prompt (fresh cache: positions restart at 0)
     t0 = now();
-    if (bpl_qwen3_eval(m, r.prompt, (uint32_t) r.n_prompt, 0, lg, 0)) die("eval failed", 0);
+    if (bpl_dense_eval(m, r.prompt, (uint32_t) r.n_prompt, 0, lg, 0)) die("eval failed", 0);
     int32_t *gen = malloc(4 * (size_t) (r.n_gen + 1));
     int agree = 0, diverged = 0;
     for (int i = 0; i < r.n_gen; i++) {
         gen[i] = bpl_argmax(lg, (uint32_t) V);
         if (!diverged && gen[i] == r.gen[i]) agree++; else diverged = 1;
-        if (i + 1 < r.n_gen && bpl_qwen3_eval(m, &gen[i], 1, (uint32_t) (r.n_prompt + i), lg, 0)) die("eval failed", 0);
+        if (i + 1 < r.n_gen && bpl_dense_eval(m, &gen[i], 1, (uint32_t) (r.n_prompt + i), lg, 0)) die("eval failed", 0);
     }
     double t_gen = now() - t0;
     fprintf(o, "], \"greedy_agree_prefix\": %d, \"greedy\": [", agree);
@@ -311,8 +311,8 @@ static int plan_rc(const unsigned char *h, size_t n, uint32_t n_ctx, const char 
     bpl_gguf g;
     int rc = bpl_gguf_parse(&g, h, n, n, gm, mb, &need);
     if (rc) { *why = bpl_gguf_error(&g); free(gm); return rc; }
-    bpl_qwen3_opts o = {n_ctx, 8, 0, 0};
-    rc = bpl_qwen3_plan(&g, &o, &bytes, why);
+    bpl_dense_opts o = {n_ctx, 8, 0, 0};
+    rc = bpl_dense_plan(&g, &o, &bytes, why);
     free(gm);
     return rc;
 }
@@ -322,22 +322,42 @@ static int run_robust(const char *path) {
     size_t n; unsigned char *b = slurp(path, &n), *c = malloc(n);
     int fails = 0; const char *why = "";
     #define EXPECT(cond, what) do { int ok_ = (cond); printf("%s  %s\n", ok_ ? "PASS" : "FAIL", what); if (!ok_) fails++; } while (0)
-    EXPECT(plan_rc(b, n, 32768, &why) == BPL_OK, "the tiny model plans at its trained context (32,768)");
-    EXPECT(plan_rc(b, n, 32769, &why) == BPL_E_RANGE, "a context above the trained one is refused");
-    size_t v;
-    memcpy(c, b, n); v = key_value(c, n, "qwen3.embedding_length");
+    // the file's family: its metadata keys start with "qwen3." or "llama."
+    const int qwen = key_value(b, n, "qwen3.embedding_length") != 0;
+    const char *ar = qwen ? "qwen3" : "llama";
+    char key[96], msg[160];
+    #define KEY(s) (snprintf(key, sizeof key, "%s.%s", ar, s), key)
+    size_t v = key_value(b, n, KEY("context_length"));
+    uint32_t trained = 0;
+    if (v) memcpy(&trained, b + v, 4);
+    snprintf(msg, sizeof msg, "the tiny %s model plans at its trained context (%u)", ar, trained);
+    EXPECT(trained && plan_rc(b, n, trained, &why) == BPL_OK, msg);
+    EXPECT(plan_rc(b, n, trained + 1, &why) == BPL_E_RANGE, "a context above the trained one is refused");
+    memcpy(c, b, n); v = key_value(c, n, KEY("embedding_length"));
     c[v] = 0xFF; c[v + 1] = 0xFF; c[v + 2] = 0xFF; c[v + 3] = 0x7F;
     EXPECT(v && plan_rc(c, n, 64, &why) == BPL_E_GGUF, "a width of 2^31 is refused before any size is computed");
-    memcpy(c, b, n); v = key_value(c, n, "qwen3.attention.head_count_kv");
+    memcpy(c, b, n); v = key_value(c, n, KEY("attention.head_count_kv"));
     c[v] = 0; c[v + 1] = 0; c[v + 2] = 1; c[v + 3] = 0;
     EXPECT(v && plan_rc(c, n, 64, &why) == BPL_E_GGUF, "more KV heads than heads is refused");
-    memcpy(c, b, n); v = key_value(c, n, "qwen3.attention.key_length");
-    if (v) c[v - 4 - strlen("qwen3.attention.key_length") + strlen("qwen3.")] = 'X';   // rename the key: the head size is then missing
-    EXPECT(v && plan_rc(c, n, 64, &why) == BPL_E_UNSUPPORTED && strstr(why, "key_length"), "a missing head size (attention.key_length) is refused");
+    if (qwen) {
+        memcpy(c, b, n); v = key_value(c, n, "qwen3.attention.key_length");
+        if (v) c[v - 4 - strlen("qwen3.attention.key_length") + strlen("qwen3.")] = 'X';   // rename the key: the head size is then missing
+        EXPECT(v && plan_rc(c, n, 64, &why) == BPL_E_UNSUPPORTED && strstr(why, "key_length"), "a missing head size (attention.key_length) is refused");
+    } else {
+        // a Llama file must not carry what this runtime leaves out: QK-Norm tensors, RoPE frequency factors
+        // renamed in place, to names of the same length (the 2-D attn_output of layer 1 becomes a QK-Norm
+        // tensor, found before the missing attn_output; token_embd becomes rope_freqs, checked first)
+        memcpy(c, b, n); v = tensor_type_at(c, n, "blk.1.attn_output.weight");
+        if (v) memcpy(c + v - 2 * 8 - 4 - 24, "blk.1.attn_q_norm.weight", 24);
+        EXPECT(v && plan_rc(c, n, 64, &why) == BPL_E_UNSUPPORTED && strstr(why, "QK-Norm"), "a Llama file with a QK-Norm tensor is refused");
+        memcpy(c, b, n); v = tensor_type_at(c, n, "token_embd.weight");
+        if (v) memcpy(c + v - 2 * 8 - 4 - 17, "rope_freqs.weight", 17);
+        EXPECT(v && plan_rc(c, n, 64, &why) == BPL_E_UNSUPPORTED && strstr(why, "rope_freqs"), "a Llama file with RoPE frequency factors (rope_freqs.weight) is refused");
+    }
     // formats this runtime does not implement are refused when planning, before any memory is reserved
     memcpy(c, b, n); v = key_value(c, n, "general.architecture");
-    if (v) memcpy(c + v + 8, "llama", 5);
-    EXPECT(v && plan_rc(c, n, 64, &why) != BPL_OK, "another architecture (llama) is refused when planning");
+    if (v) memcpy(c + v + 8, "gemma", 5);
+    EXPECT(v && plan_rc(c, n, 64, &why) == BPL_E_UNSUPPORTED, "another architecture (gemma) is refused when planning");
     memcpy(c, b, n); v = tensor_type_at(c, n, "output_norm.weight");
     if (v) { c[v] = 1; c[v + 1] = c[v + 2] = c[v + 3] = 0; }                    // F16
     EXPECT(v && plan_rc(c, n, 64, &why) != BPL_OK, "an F16 norm vector (only F32 is implemented) is refused when planning");
@@ -351,79 +371,79 @@ static int run_robust(const char *path) {
     }
 
     // a non-finite F32 weight makes the model permanently unusable
-    bpl_qwen3_opts o = {64, 8, 0, 0};
+    bpl_dense_opts o = {64, 8, 0, 0};
     uint64_t mb = bpl_gguf_mem_bytes(b, n), need, bytes;
     void *gm = amalloc(mb);
     bpl_gguf g;
     bpl_gguf_parse(&g, b, n, n, gm, mb, &need);
-    bpl_qwen3_plan(&g, &o, &bytes, &why);
+    bpl_dense_plan(&g, &o, &bytes, &why);
     uint8_t *mem = amalloc(bytes);
     bpl_arena_set(mem, bytes);
-    bpl_qwen3 *m;
-    bpl_qwen3_create(mem, bytes, &g, &o, &m, &why);
-    uint32_t sb; uint8_t *stage = bpl_qwen3_stage(m, &sb);
+    bpl_dense *m;
+    bpl_dense_create(mem, bytes, &g, &o, &m, &why);
+    uint32_t sb; uint8_t *stage = bpl_dense_stage(m, &sb);
     int bad_rc = 0, after_rc = 0;
-    for (uint32_t i = 0; i < bpl_qwen3_n_weights(m); i++) {
+    for (uint32_t i = 0; i < bpl_dense_n_weights(m); i++) {
         uint64_t off, nbytes; const char *name;
-        bpl_qwen3_weight(m, i, &off, &nbytes, &name);
+        bpl_dense_weight(m, i, &off, &nbytes, &name);
         memcpy(stage, b + off, nbytes);
         if (!strcmp(name, "output_norm.weight")) { float inf = 1.0f / 0.0f; memcpy(stage + 8, &inf, 4); }
-        int rc = bpl_qwen3_ingest(m, i, (uint32_t) nbytes);
+        int rc = bpl_dense_ingest(m, i, (uint32_t) nbytes);
         if (!strcmp(name, "output_norm.weight")) bad_rc = rc; else if (bad_rc && !after_rc) after_rc = rc;
     }
-    EXPECT(bad_rc == BPL_E_NONFINITE_INPUT && after_rc == BPL_E_STATE && !bpl_qwen3_ready(m), "an Inf in an F32 weight fails the model; later ingests are refused and it never becomes ready");
-    bpl_qwen3_destroy(m);
+    EXPECT(bad_rc == BPL_E_NONFINITE_INPUT && after_rc == BPL_E_STATE && !bpl_dense_ready(m), "an Inf in an F32 weight fails the model; later ingests are refused and it never becomes ready");
+    bpl_dense_destroy(m);
 
     // an Inf block scale in a weight matrix (whatever its type) is refused in the same way
-    bpl_qwen3_create(mem, bytes, &g, &o, &m, &why);
-    stage = bpl_qwen3_stage(m, &sb);
+    bpl_dense_create(mem, bytes, &g, &o, &m, &why);
+    stage = bpl_dense_stage(m, &sb);
     const bpl_gguf_tensor *qt = &g.t[bpl_gguf_find_tensor(&g, "blk.0.attn_q.weight")];
     const size_t scale_at = qt->type == 14 ? 208 : 0;          // Q6_K keeps d at the end of its block
     int scale_rc = 0;
-    for (uint32_t i = 0; i < bpl_qwen3_n_weights(m) && !scale_rc; i++) {
+    for (uint32_t i = 0; i < bpl_dense_n_weights(m) && !scale_rc; i++) {
         uint64_t off, nbytes; const char *name;
-        bpl_qwen3_weight(m, i, &off, &nbytes, &name);
+        bpl_dense_weight(m, i, &off, &nbytes, &name);
         memcpy(stage, b + off, nbytes);
         if (!strcmp(name, "blk.0.attn_q.weight")) { stage[scale_at] = 0x00; stage[scale_at + 1] = 0x7C; }   // fp16 +Inf
-        int rc = bpl_qwen3_ingest(m, i, (uint32_t) nbytes);
+        int rc = bpl_dense_ingest(m, i, (uint32_t) nbytes);
         if (!strcmp(name, "blk.0.attn_q.weight")) scale_rc = rc ? rc : -1;
     }
     char what[160];
     snprintf(what, sizeof what, "an Inf block scale in a weight matrix (type %u) is refused and the model never becomes ready", qt->type);
-    EXPECT(scale_rc == BPL_E_NONFINITE_SCALE && !bpl_qwen3_ready(m), what);
+    EXPECT(scale_rc == BPL_E_NONFINITE_SCALE && !bpl_dense_ready(m), what);
     int32_t tok = 1; float lg[400];
-    EXPECT(bpl_qwen3_eval(m, &tok, 1, 0, lg, 0) == BPL_E_STATE, "a failed model refuses eval");
-    bpl_qwen3_destroy(m);
-    EXPECT(!bpl_qwen3_ready(m) && bpl_qwen3_n_weights(m) == 0 && bpl_qwen3_hp(m) == NULL && bpl_qwen3_eval(m, &tok, 1, 0, lg, 0) == BPL_E_STATE &&
-           bpl_qwen3_ingest(m, 0, 1) == BPL_E_STATE, "a destroyed handle fails safely in every call");
-    EXPECT(!bpl_qwen3_ready((const bpl_qwen3 *) (mem + 8)) && bpl_qwen3_n_weights((const bpl_qwen3 *) (mem + 64)) == 0, "a pointer that is not a model fails safely");
+    EXPECT(bpl_dense_eval(m, &tok, 1, 0, lg, 0) == BPL_E_STATE, "a failed model refuses eval");
+    bpl_dense_destroy(m);
+    EXPECT(!bpl_dense_ready(m) && bpl_dense_n_weights(m) == 0 && bpl_dense_hp(m) == NULL && bpl_dense_eval(m, &tok, 1, 0, lg, 0) == BPL_E_STATE &&
+           bpl_dense_ingest(m, 0, 1) == BPL_E_STATE, "a destroyed handle fails safely in every call");
+    EXPECT(!bpl_dense_ready((const bpl_dense *) (mem + 8)) && bpl_dense_n_weights((const bpl_dense *) (mem + 64)) == 0, "a pointer that is not a model fails safely");
     // the sub-layer functions refuse buffers inside the model's memory and out-of-range positions
-    bpl_qwen3_create(mem, bytes, &g, &o, &m, &why);
-    stage = bpl_qwen3_stage(m, &sb);
-    for (uint32_t i = 0; i < bpl_qwen3_n_weights(m); i++) {
+    bpl_dense_create(mem, bytes, &g, &o, &m, &why);
+    stage = bpl_dense_stage(m, &sb);
+    for (uint32_t i = 0; i < bpl_dense_n_weights(m); i++) {
         uint64_t off, nbytes; const char *name;
-        bpl_qwen3_weight(m, i, &off, &nbytes, &name);
+        bpl_dense_weight(m, i, &off, &nbytes, &name);
         memcpy(stage, b + off, nbytes);
-        bpl_qwen3_ingest(m, i, (uint32_t) nbytes);
+        bpl_dense_ingest(m, i, (uint32_t) nbytes);
     }
-    const uint32_t D = bpl_qwen3_hp(m)->n_embd;
+    const uint32_t D = bpl_dense_hp(m)->n_embd;
     float *xbuf = calloc((size_t) 8 * D, 4), *obuf = calloc((size_t) 8 * D, 4);
-    EXPECT(bpl_qwen3_ready(m) && bpl_qwen3_attention(m, 0, xbuf, 1, 0, NULL, obuf) == BPL_OK, "the sub-layer functions work on ordinary buffers");
-    EXPECT(bpl_qwen3_attention(m, 0, xbuf, 1, 0xFFFFFFFFu, NULL, obuf) == BPL_E_RANGE, "a position near 2^32 is refused (no wraparound)");
-    EXPECT(bpl_qwen3_attention(m, 0, xbuf, 0, 0, NULL, obuf) == BPL_E_RANGE && bpl_qwen3_ffn(m, 0, xbuf, 9, NULL, obuf) == BPL_E_RANGE,
+    EXPECT(bpl_dense_ready(m) && bpl_dense_attention(m, 0, xbuf, 1, 0, NULL, obuf) == BPL_OK, "the sub-layer functions work on ordinary buffers");
+    EXPECT(bpl_dense_attention(m, 0, xbuf, 1, 0xFFFFFFFFu, NULL, obuf) == BPL_E_RANGE, "a position near 2^32 is refused (no wraparound)");
+    EXPECT(bpl_dense_attention(m, 0, xbuf, 0, 0, NULL, obuf) == BPL_E_RANGE && bpl_dense_ffn(m, 0, xbuf, 9, NULL, obuf) == BPL_E_RANGE,
            "zero rows and more rows than n_batch are refused");
-    EXPECT(bpl_qwen3_ffn(m, 0, xbuf, 1, NULL, (float *) (mem + 4096)) == BPL_E_BOUNDS &&
-           bpl_qwen3_final_norm(m, xbuf, 1, (float *) (mem + bytes - 64)) == BPL_E_BOUNDS &&
-           bpl_qwen3_embed(m, NULL, 1, obuf) == BPL_E_BOUNDS && bpl_qwen3_lm_head(m, xbuf, 1, NULL) == BPL_E_BOUNDS,
+    EXPECT(bpl_dense_ffn(m, 0, xbuf, 1, NULL, (float *) (mem + 4096)) == BPL_E_BOUNDS &&
+           bpl_dense_final_norm(m, xbuf, 1, (float *) (mem + bytes - 64)) == BPL_E_BOUNDS &&
+           bpl_dense_embed(m, NULL, 1, obuf) == BPL_E_BOUNDS && bpl_dense_lm_head(m, xbuf, 1, NULL) == BPL_E_BOUNDS,
            "an output inside the model's memory, or a NULL buffer, is refused");
     free(xbuf); free(obuf);
-    bpl_qwen3_destroy(m);
+    bpl_dense_destroy(m);
 
     // tensor registry slots are reclaimed: many more create/destroy cycles than the registry has slots
     int cycles_ok = 1;
     for (int k = 0; k < 120 && cycles_ok; k++) {
-        cycles_ok = bpl_qwen3_create(mem, bytes, &g, &o, &m, &why) == BPL_OK;
-        if (cycles_ok) bpl_qwen3_destroy(m);
+        cycles_ok = bpl_dense_create(mem, bytes, &g, &o, &m, &why) == BPL_OK;
+        if (cycles_ok) bpl_dense_destroy(m);
     }
     EXPECT(cycles_ok, "120 model create/destroy cycles succeed: registry slots are reclaimed");
     printf("runtime robustness: %s\n", fails ? "FAILED" : "all checks passed");
@@ -437,9 +457,9 @@ static int run_check(const char *path) {
     void *gm = amalloc(mb);
     static bpl_gguf g;
     if (bpl_gguf_parse(&g, h, n, n, gm, mb, &need)) { printf("%s\n", bpl_gguf_error(&g)); return 3; }
-    bpl_qwen3_opts o = {64, 8, 0, 0};
+    bpl_dense_opts o = {64, 8, 0, 0};
     const char *why = 0;
-    if (bpl_qwen3_plan(&g, &o, &bytes, &why)) { printf("%s\n", why); return 3; }
+    if (bpl_dense_plan(&g, &o, &bytes, &why)) { printf("%s\n", why); return 3; }
     return 0;
 }
 
@@ -448,6 +468,6 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "robust")) return run_robust(argv[2]);
     if (argc == 6 && !strcmp(argv[1], "layers")) return run_layers(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 8 && !strcmp(argv[1], "generate")) return run_generate(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
-    fprintf(stderr, "usage: test_qwen3 layers MODEL LAYERS.bin BATCH.bin POLICY | generate MODEL REF.bin POLICY f32|f16 batch|single OUT.json\n");
+    fprintf(stderr, "usage: test_dense layers MODEL LAYERS.bin BATCH.bin POLICY | generate MODEL REF.bin POLICY f32|f16 batch|single OUT.json\n");
     return 2;
 }

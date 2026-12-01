@@ -12,6 +12,7 @@ typedef uint64_t u64;
 
 struct bpl_tok {
     u32 magic, n_tokens, n_merges, hash_mask, merge_mask, n_added;
+    u32 pre;                 // BPL_TOK_PRE_QWEN2 (the default) or BPL_TOK_PRE_SMOLLM
     i32 byte_id[256];        // token of each single byte
     u32 added_first[257];    // added[] index range per first byte; within a byte, longest first
     u8 *raw;                 // bytes of every token, concatenated
@@ -443,6 +444,13 @@ int bpl_tok_init(void *mem, size_t mem_bytes, const bpl_vocab_src *v, bpl_tok **
 
 uint32_t bpl_tok_n_tokens(const bpl_tok *t) { return t->n_tokens; }
 
+int bpl_tok_set_pre(bpl_tok *t, int pre) {
+    if (!t || t->magic != TOK_MAGIC) return BPL_E_STATE;
+    if (pre != BPL_TOK_PRE_QWEN2 && pre != BPL_TOK_PRE_SMOLLM) return BPL_E_RANGE;
+    t->pre = (u32) pre;
+    return BPL_OK;
+}
+
 int32_t bpl_tok_type(const bpl_tok *t, int32_t id) {
     return (id >= 0 && (u32) id < t->n_tokens) ? t->type[id] : 0;
 }
@@ -569,14 +577,55 @@ static u32 pretok_match(const u32 *c, u32 n, u32 i) {
     return j - 1;
 }
 
-// NFC, pre-tokenize and BPE one segment of text between added tokens.
+// End of the GPT-2 pre-tokenizer match starting at c[i] within c[0..n) (always > i), as the Hugging Face
+// ByteLevel pre-tokenizer applies it (case-sensitive contractions; the trailing \s+ alternative too):
+//   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+static u32 gpt2_match(const u32 *c, u32 n, u32 i) {
+    u32 x = c[i];
+    if (x == '\'' && i + 1 < n) {
+        u32 a = c[i + 1], b = i + 2 < n ? c[i + 2] : 0;
+        if (a == 's' || a == 't' || a == 'm' || a == 'd') return i + 2;
+        if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return i + 3;
+    }
+    const u32 cls[3] = {BPL_UCLS_LETTER, BPL_UCLS_NUMBER, BPL_UCLS_OTHER};     // ` ?\p{L}+`, ` ?\p{N}+`, ` ?[^\s\p{L}\p{N}]+`
+    for (u32 k = 0; k < 3; k++) {
+        u32 j = i;
+        if (x == ' ' && i + 1 < n && ucls(c[i + 1]) == cls[k]) j = i + 1;
+        if (ucls(c[j]) != cls[k]) continue;
+        while (j < n && ucls(c[j]) == cls[k]) j++;
+        return j;
+    }
+    u32 j = i;                                     // \s+(?!\S) | \s+
+    while (j < n && ucls(c[j]) == BPL_UCLS_SPACE) j++;
+    if (j == n || j - i < 2) return j;
+    return j - 1;
+}
+
+// Pre-tokenize and BPE one segment of text between added tokens: Qwen2 (NFC, then the Qwen2 split) or
+// SmolLM (no normaliser; every \p{N} character on its own, then the GPT-2 split inside each other run).
 static void encode_segment(const bpl_tok *t, const u8 *p, size_t n, u32 *cps, u32 *tmp, sink *s) {
     if (n == 0) return;
-    u32 m = nfc_cps(p, n, cps, tmp);
+    u32 m;
+    if (t->pre == BPL_TOK_PRE_SMOLLM) {
+        u32 c; m = 0;
+        for (size_t i = 0; i < n;) { i += (size_t) utf8_next(p + i, n - i, &c); cps[m++] = c; }
+    } else {
+        m = nfc_cps(p, n, cps, tmp);
+    }
     u8 *buf = (u8 *) tmp;           // the ordering buffer is free again: bytes of one piece
     size_t buf_cap = (size_t) 4 * (BPL_NFC_CP_PER_BYTE * n + 4);
+    u32 run_end = 0;                // SmolLM: end of the current run without digits
     for (u32 i = 0; i < m && !s->err;) {
-        u32 e = pretok_match(cps, m, i);
+        u32 e;
+        if (t->pre == BPL_TOK_PRE_SMOLLM) {
+            if (ucls(cps[i]) == BPL_UCLS_NUMBER) e = i + 1;
+            else {
+                if (run_end <= i) { run_end = i; while (run_end < m && ucls(cps[run_end]) != BPL_UCLS_NUMBER) run_end++; }
+                e = gpt2_match(cps, run_end, i);
+            }
+        } else {
+            e = pretok_match(cps, m, i);
+        }
         size_t b = 0;
         for (u32 k = i; k < e; k++) {
             if (b + 4 > buf_cap) { s->err = BPL_E_SCRATCH; return; }

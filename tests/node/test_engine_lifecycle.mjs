@@ -26,8 +26,8 @@ const probe = await Engine.create(fs.readFileSync(wasmPath));
 await probe.loadModel(sourceOf(data), OPTS);
 const x = probe.x, offp = probe.alloc(8, 8), nbp = probe.alloc(8, 8), namep = probe.alloc(4, 4);
 let lastBig = null;
-for (let i = 0; i < x.bpl_qwen3_n_weights(probe.model); i++) {
-  x.bpl_qwen3_weight(probe.model, i, offp, nbp, namep);
+for (let i = 0; i < x.bpl_dense_n_weights(probe.model); i++) {
+  x.bpl_dense_weight(probe.model, i, offp, nbp, namep);
   const nb = probe.u64at(nbp, 'size');
   if (nb >= 210 && probe.str(probe.dv.getUint32(namep, true)).includes('ffn_down')) lastBig = { off: probe.u64at(offp, 'off'), nb };
 }

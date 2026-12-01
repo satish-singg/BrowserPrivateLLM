@@ -1,6 +1,9 @@
-"""Qwen3 in NumPy float64 on the dequantised weights of a GGUF file, written from the architecture.
+"""The dense transformers the engine implements (Qwen3 and Llama, chosen by general.architecture) in NumPy
+float64 on the dequantised weights of a GGUF file, written from the architecture: Qwen3 has QK-Norm, NEOX
+RoPE and a stated head size; Llama has no QK-Norm, NORM RoPE (adjacent pairs) and head size width / heads
+unless stated.
 
-Shared by qwen3_numpy.py (whole-model passes) and qwen3_layers.py (layer-local check). Every weight
+Shared by dense_numpy.py (whole-model passes) and dense_layers.py (layer-local check). Every weight
 matmul can optionally reproduce the pinned ggml CPU backend's activation quantisation (ggml_emul.py),
 together with ggml's float32 RMSNorm (so the values that get quantised match llama.cpp's bit for bit when
 the input does); everything else is float64. It is a high-precision reference with llama.cpp-style
@@ -16,19 +19,23 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ggml_emul import emul_matmul  # noqa: E402
 
 
-class Qwen3:
+class DenseModel:
     def __init__(self, gguf, path):
         self.gguf = gguf
         r = gguf.GGUFReader(path)
         arch = r.fields["general.architecture"].contents()
-        if arch != "qwen3":
-            raise SystemExit(f"{path}: architecture {arch}, this reference implements qwen3 only")
-        meta = lambda k, d=None: r.fields[f"qwen3.{k}"].contents() if f"qwen3.{k}" in r.fields else d  # noqa: E731
+        if arch not in ("qwen3", "llama"):
+            raise SystemExit(f"{path}: architecture {arch}, this reference implements qwen3 and llama")
+        self.arch = arch
+        meta = lambda k, d=None: r.fields[f"{arch}.{k}"].contents() if f"{arch}.{k}" in r.fields else d  # noqa: E731
         self.D, self.L = meta("embedding_length"), meta("block_count")
         self.NH, self.NKV = meta("attention.head_count"), meta("attention.head_count_kv")
         self.HD = meta("attention.key_length")   # Qwen3's head size is not width / heads, so it must be stated
-        if self.HD is None:
+        if self.HD is None and arch == "qwen3":
             raise SystemExit(f"{path}: missing qwen3.attention.key_length (the head size)")
+        if self.HD is None:
+            self.HD = self.D // self.NH
+        self.rope_norm = arch == "llama"
         self.EPS, self.BASE = meta("attention.layer_norm_rms_epsilon"), meta("rope.freq_base", 10000.0)
         self.T = {t.name: t for t in r.tensors}
         self.tied = "output.weight" not in self.T
@@ -69,11 +76,16 @@ class Qwen3:
     def norm(self, x, g, emulate):
         return self.rms_ggml(x, g) if emulate else self.rms(x, g)
 
-    def rope(self, x, pos):  # NEOX: rotate the two halves of each head
+    def rope(self, x, pos):  # NEOX rotates the two halves of each head, NORM the adjacent pairs
         half = self.HD // 2
         inv = self.BASE ** (-np.arange(half, dtype=np.float64) * 2 / self.HD)
         ang = pos[:, None] * inv[None, :]
         c, s = np.cos(ang)[:, None, :], np.sin(ang)[:, None, :]
+        if self.rope_norm:
+            x1, x2 = x[..., 0::2], x[..., 1::2]
+            out = np.empty_like(x)
+            out[..., 0::2], out[..., 1::2] = x1 * c - x2 * s, x2 * c + x1 * s
+            return out
         x1, x2 = x[..., :half], x[..., half:]
         return np.concatenate([x1 * c - x2 * s, x2 * c + x1 * s], axis=-1)
 

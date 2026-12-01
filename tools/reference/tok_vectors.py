@@ -5,15 +5,16 @@
       the tokenizer arrays of a GGUF file, exactly as stored (tokens, token types, merges). The overlay
       ({"id": [text, type], ...}) replaces single tokens; it is used only to turn llama.cpp's Qwen2
       vocabulary into a Qwen3 one for the committed fixture (see tests/tokenizer/README.md).
-  tok_vectors.py fixture FIXTURE.jsonl[.gz] OUT.bin
-      the fixture cases with the oracle's NFC of each text (what decoding the ids must give back)
+  tok_vectors.py fixture FIXTURE.jsonl[.gz] [--raw] OUT.bin
+      the fixture cases with what decoding the ids must give back: the oracle's NFC of each text, or with
+      --raw the text itself (a tokenizer without a normaliser, such as SmolLM's)
   tok_vectors.py utf8 OUT.bin
       byte strings, many of them ill-formed, with Python's errors="replace" decoding (one U+FFFD per
       maximal subpart, as the Hugging Face decoder's from_utf8_lossy does)
 
 Formats (little-endian):
-  BPLV u32 version=1, n_tokens, n_merges, then u32 tok_off[n_tokens+1], i32 types[n_tokens],
-       u32 merge_off[n_merges+1], token bytes, merge bytes
+  BPLV u32 version=2, n_tokens, n_merges, pre (0 qwen2, 1 smollm: tokenizer.ggml.pre), then
+       u32 tok_off[n_tokens+1], i32 types[n_tokens], u32 merge_off[n_merges+1], token bytes, merge bytes
   BPLT u32 version=1, n_cases, per case: u32 parse_special, u32 len + name, u32 len + text,
        u32 n + i32 ids, u32 len + NFC text
   BPLU u32 version=1, n_cases, per case: u32 len + input bytes, u32 len + expected output
@@ -40,6 +41,10 @@ def cmd_vocab(llama_dir, model, out, overlay=None):
 
     if r.fields["tokenizer.ggml.model"].contents() != "gpt2":
         sys.exit(f"{model}: tokenizer.ggml.model is not gpt2 (byte-level BPE)")
+    PRE = {"qwen2": 0, "smollm": 1}
+    pre = r.fields["tokenizer.ggml.pre"].contents()
+    if pre not in PRE:
+        sys.exit(f"{model}: tokenizer.ggml.pre {pre!r} is not one the tokenizer implements ({', '.join(PRE)})")
     toks = strings("tokenizer.ggml.tokens")
     types = [int(x) for x in r.fields["tokenizer.ggml.token_type"].contents()]
     merges = strings("tokenizer.ggml.merges")
@@ -52,7 +57,7 @@ def cmd_vocab(llama_dir, model, out, overlay=None):
             o += len(it); out_.append(o)
         return out_
     with open(out, "wb") as f:
-        f.write(b"BPLV" + struct.pack("<3I", 1, len(toks), len(merges)))
+        f.write(b"BPLV" + struct.pack("<4I", 2, len(toks), len(merges), PRE[pre]))
         f.write(struct.pack(f"<{len(toks) + 1}I", *offs(toks)))
         f.write(struct.pack(f"<{len(types)}i", *types))
         f.write(struct.pack(f"<{len(merges) + 1}I", *offs(merges)))
@@ -60,7 +65,7 @@ def cmd_vocab(llama_dir, model, out, overlay=None):
     print(f"{out}: {len(toks)} tokens, {len(merges)} merges, pre-tokenizer {r.fields['tokenizer.ggml.pre'].contents()}")
 
 
-def cmd_fixture(path, out):
+def cmd_fixture(path, out, raw=False):
     from tokenizers import normalizers
     nfc = normalizers.NFC()
     opener = gzip.open if path.endswith(".gz") else open
@@ -70,7 +75,7 @@ def cmd_fixture(path, out):
         for r in rows:
             f.write(struct.pack("<I", 1 if r["parse_special"] else 0) + blob(r["name"].encode()) + blob(r["text"].encode()))
             f.write(struct.pack(f"<I{len(r['ids'])}i", len(r["ids"]), *r["ids"]))
-            f.write(blob(nfc.normalize_str(r["text"]).encode()))
+            f.write(blob((r["text"] if raw else nfc.normalize_str(r["text"])).encode()))
     print(f"{out}: {len(rows)} cases")
 
 
@@ -93,6 +98,8 @@ def cmd_utf8(out):
 
 if __name__ == "__main__":
     a, overlay = sys.argv[1:], None
+    raw = "--raw" in a
+    a = [x for x in a if x != "--raw"]
     if "--overlay" in a:
         k = a.index("--overlay")
         overlay = a[k + 1] if k + 1 < len(a) else sys.exit(__doc__)
@@ -100,7 +107,7 @@ if __name__ == "__main__":
     if a[:1] == ["vocab"] and len(a) == 4:
         cmd_vocab(a[1], a[2], a[3], overlay)
     elif a[:1] == ["fixture"] and len(a) == 3:
-        cmd_fixture(a[1], a[2])
+        cmd_fixture(a[1], a[2], raw)
     elif a[:1] == ["utf8"] and len(a) == 2:
         cmd_utf8(a[1])
     else:
