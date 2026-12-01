@@ -1,0 +1,3 @@
+# The site's address opens the app (copied to build/site/_redirects for Cloudflare Pages).
+/ /app/ 301
+/app /app/ 301

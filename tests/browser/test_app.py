@@ -41,6 +41,11 @@ CATALOG = f"""export const MODELS = [{{ id: 'tiny-qwen3', name: 'Tiny test model
 WORKER = open(os.path.join(ROOT, "app", "worker.mjs"), encoding="utf-8").read()
 SLOW_TICK = "const tick = () => new Promise((r) => setTimeout(r, 60));"
 assert WORKER.count("const tick = () => new Promise((r) => setTimeout(r, 0));") == 1
+# a response the test serves itself carries what tools/serve_app.py sends (a worker script needs the same
+# embedder policy as its page, or the browser refuses to start it)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from serve_app_headers import HEADERS as _H
+SERVER_HEADERS = {"Content-Type": "text/javascript", **_H}
 WORKER_SLOW = WORKER.replace("const tick = () => new Promise((r) => setTimeout(r, 0));", SLOW_TICK)
 server = subprocess.Popen([sys.executable, os.path.join(ROOT, "tools", "serve_app.py"), ROOT, str(port)])
 failures, served = [], []
@@ -86,11 +91,11 @@ try:
         browser = p.chromium.launch(headless=True) if CHROME == "bundled" else p.chromium.launch(executable_path=CHROME, headless=True)
         ctx = browser.new_context()
         errors = []
-        ctx.route("**/app/models.mjs", lambda r: r.fulfill(status=200, body=CATALOG, headers={"Content-Type": "text/javascript"}))
+        ctx.route("**/app/models.mjs", lambda r: r.fulfill(status=200, body=CATALOG, headers=SERVER_HEADERS))
         ctx.route(URL, serve_model)
         slow = {"on": False}
         ctx.route("**/app/worker.mjs", lambda r: r.fulfill(status=200, body=WORKER_SLOW if slow["on"] else WORKER,
-                                                          headers={"Content-Type": "text/javascript"}))
+                                                          headers=SERVER_HEADERS))
         page = ctx.new_page()
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
@@ -115,6 +120,15 @@ try:
             conn.close()
             if st != 404: served_paths.append(f"{path}: {st}")
         check(not served_paths, f"the server refuses paths outside app/ and build/*.wasm, however encoded ({served_paths or 'all 404'})")
+        # the three copies of the policy agree: the local server, the public site's _headers, the page's <meta>
+        pub = {}
+        for line in open(os.path.join(ROOT, "tools", "pages", "_headers")).read().split("\n/build/")[0].splitlines():
+            if line.startswith("  ") and ": " in line:
+                k, v = line.strip().split(": ", 1); pub[k] = v
+        meta = page.get_attribute('meta[http-equiv="Content-Security-Policy"]', "content")
+        check(all(pub.get(k) == v for k, v in _H.items()) and meta == _H["Content-Security-Policy"].replace("; frame-ancestors 'none'", ""),
+              "the public site's headers and the page's <meta> policy match the local server's")
+        check(page.evaluate("() => self.crossOriginIsolated") is True, "the page is cross-origin isolated (COOP and COEP), as threads require")
         n_err = len(errors)
         blocked = page.evaluate("fetch('https://example.com/').then(() => 'sent', () => 'blocked')")
         check(blocked == "blocked", "the page cannot connect to another site")

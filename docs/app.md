@@ -21,7 +21,17 @@ so the page and its worker can fetch only from this server and from Hugging Face
 
 ## The public site
 
-The same app is published at https://satish-singg.github.io/BrowserPrivateLLM/ by `.github/workflows/pages.yml` after the tests pass on `main`. `scripts/11_build_site.sh` assembles it in `build/site/`: a front page with the link-preview tags (title, description and `app/og.png`, made from `tools/pages/og.html`) that forwards to `app/`, the app itself, the two engine builds, and `manifest.json` with the SHA-256 and size of every file and the source commit. GitHub Pages cannot send headers, so the page carries the same Content-Security-Policy in a `<meta>` element (without `frame-ancestors`, which only a header can set). A worker's policy comes only from headers, so on GitHub Pages the worker runs without one; the worker's code contacts only the pinned Hugging Face URLs. For the policy on the worker as well, serve the app locally with `09_serve_app.sh`. Devices that report 4 GB of memory or less start with the 4,096-token context.
+The same app is published at https://quantum-rishi.in on Cloudflare Pages (project `quantum-rishi`) by `.github/workflows/deploy.yml` after the tests pass on `main`, using the repository secrets `CLOUDFLARE_API_TOKEN` (permission Account / Cloudflare Pages / Edit) and `CLOUDFLARE_ACCOUNT_ID`. `scripts/11_build_site.sh` assembles the site in `build/site/`:
+
+| File | Purpose |
+|---|---|
+| `_headers` | On every file: the same Content-Security-Policy, cross-origin isolation (COOP `same-origin`, COEP `require-corp`, which WebAssembly threads require), nosniff, no referrer, and a Permissions-Policy that turns off camera, microphone and location. From `tools/pages/_headers` |
+| `_redirects` | `/` and `/app` go to `/app/` |
+| `index.html` | A front page with the link-preview tags that forwards to `app/`, for hosts without redirects |
+| `app/`, `build/engine_*.wasm` | The app and the two engine builds |
+| `manifest.json` | SHA-256 and size of every file, and the source commit |
+
+The local server sends the same headers (`tools/serve_app_headers.py`), so the app is tested under the same policy and isolation as the public site; the browser test checks that the three copies of the policy (local server, `_headers`, and the page's `<meta>` element, which keeps the policy on hosts that send no headers) agree. Link previews use the title, description and `app/og.png` (made from `tools/pages/og.html`). Devices that report 4 GB of memory or less start with the 4,096-token context.
 
 ## Getting a model
 

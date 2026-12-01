@@ -11,18 +11,8 @@ import os
 import sys
 
 ROOT, PORT = os.path.abspath(sys.argv[1]), int(sys.argv[2])
-CSP = "; ".join([
-    "default-src 'self'",
-    "script-src 'self' 'wasm-unsafe-eval'",
-    "connect-src 'self' https://huggingface.co https://*.huggingface.co https://*.hf.co",
-    "worker-src 'self'",
-    "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data:",
-    "object-src 'none'",
-    "base-uri 'none'",
-    "form-action 'none'",
-    "frame-ancestors 'none'",
-])
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from serve_app_headers import HEADERS
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -58,9 +48,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", CSP)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
+        for k, v in HEADERS.items():
+            self.send_header(k, v)
         super().end_headers()
 
     def log_message(self, fmt, *args):

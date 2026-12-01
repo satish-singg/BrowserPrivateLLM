@@ -4,7 +4,7 @@ The claim the app makes, in these words: **after the model is downloaded, prompt
 
 ## Status
 
-The app today: everything runs in the tab; the model download goes only to the pinned Hugging Face URL and is verified by SHA-256; attached text files are read in the browser; the local server (`tools/serve_app.py`) sends a Content-Security-Policy on every response that limits connections to the app's own server and Hugging Face ([app.md](app.md#running-it)), checked by the browser test. On the public GitHub Pages site the page carries the same policy in a `<meta>` element; the worker, whose policy can only come from headers, runs without one there ([app.md](app.md#the-public-site)). Chats are kept in memory only and are gone when the tab closes.
+The app today: everything runs in the tab; the model download goes only to the pinned Hugging Face URL and is verified by SHA-256; attached text files are read in the browser; the local server (`tools/serve_app.py`) sends a Content-Security-Policy on every response that limits connections to the app's own server and Hugging Face ([app.md](app.md#running-it)), checked by the browser test. The public site at https://quantum-rishi.in sends the same policy as a header on every file, so it covers the worker too ([app.md](app.md#the-public-site)). Chats are kept in memory only and are gone when the tab closes.
 
 Planned and described below as the design: `Connection-Allowlist`, the service worker with the offline switch, the network ledger, stored and encrypted chat history, KV snapshots, and PDF parsing with retrieval.
 

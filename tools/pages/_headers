@@ -1,0 +1,15 @@
+# Response headers for every file of the site on Cloudflare Pages (copied to build/site/_headers).
+# Content-Security-Policy: scripts and WebAssembly only from this site; connections only to this site and
+# Hugging Face (the model download); applies to the page and to its worker.
+# Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy make the page cross-origin isolated, which
+# browsers require before WebAssembly threads may share memory.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://huggingface.co https://*.huggingface.co https://*.hf.co; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
+
+/build/*.wasm
+  Cache-Control: public, max-age=3600

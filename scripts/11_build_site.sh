@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# 11_build_site.sh - assembles the static site that GitHub Pages publishes (the CI workflow pages.yml runs
-# it), in build/site/:
-#   index.html                     the front door (link-preview tags, then on to app/)
+# 11_build_site.sh - assembles the static site published at https://quantum-rishi.in on Cloudflare Pages
+# (the CI workflow deploy.yml runs it), in build/site/:
+#   _headers, _redirects           response headers (security policy, cross-origin isolation) and / -> /app/
+#   index.html                     the front door (link-preview tags, then on to app/), for hosts without redirects
 #   app/                           the app, as in the repository
 #   build/engine_scalar.wasm       the engines the app loads
 #   build/engine_simd.wasm
@@ -10,7 +11,7 @@
 # The site is rebuilt from scratch every time, so it is always the current source (nothing to resume).
 #   bash scripts/11_build_site.sh               build it
 #   bash scripts/11_build_site.sh --serve 8090  build it and preview it at http://127.0.0.1:8090/ with a plain
-#                                               static server that sends no headers, as GitHub Pages does
+#                                               static server (it ignores _headers and _redirects)
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 bpl_log_start 11_build_site
 SERVE=""
@@ -27,6 +28,7 @@ mkdir -p "$SITE/build"
 cp -R "$BPL_ROOT/app" "$SITE/app"
 cp "$BPL_BUILD/engine_scalar.wasm" "$BPL_BUILD/engine_simd.wasm" "$SITE/build/"
 cp "$BPL_ROOT/tools/pages/index.html" "$SITE/index.html"
+cp "$BPL_ROOT/tools/pages/_headers" "$BPL_ROOT/tools/pages/_redirects" "$SITE/"
 touch "$SITE/.nojekyll"
 COMMIT="$(git -C "$BPL_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 python3 - "$SITE" "$COMMIT" <<'PY'
