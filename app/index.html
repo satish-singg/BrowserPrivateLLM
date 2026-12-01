@@ -99,34 +99,27 @@
     <div class="err" id="err" role="alert"></div>
     <div class="chips" id="chips"></div>
     <div class="box">
+      <input type="file" id="attach" multiple hidden>
+      <button id="attachBtn" class="icon" type="button" title="Attach text files (UTF-8: up to 2 MiB each, 4 MiB and 16 files in all). They are read here and added to your message.">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13.5 6.5l-6 6a1.8 1.8 0 0 0 2.5 2.5l6.2-6.2a3.4 3.4 0 0 0-4.8-4.8L5.2 10.2a5 5 0 0 0 7 7l5-5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      </button>
       <textarea id="input" rows="1" placeholder="Load a model to start chatting" disabled></textarea>
-      <div class="box-row">
-        <input type="file" id="attach" multiple hidden>
-        <button id="attachBtn" class="icon" type="button" title="Attach text files (UTF-8: up to 2 MiB each, 4 MiB and 16 files in all). They are read here and added to your message.">
-          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13.5 6.5l-6 6a1.8 1.8 0 0 0 2.5 2.5l6.2-6.2a3.4 3.4 0 0 0-4.8-4.8L5.2 10.2a5 5 0 0 0 7 7l5-5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-        </button>
-        <label class="chip-toggle" title="The model reasons step by step before answering (slower, often better for maths and logic)">
-          <input type="checkbox" id="thinking"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a5 5 0 0 0-3 9v2h6v-2a5 5 0 0 0-3-9zM8 17h4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Think</span>
-        </label>
-        <div class="settings-wrap">
-          <button id="settingsBtn" class="icon" type="button" title="Answer settings" aria-haspopup="true" aria-expanded="false">
-            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h8M15 6h1M4 14h1M8 14h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="13.5" cy="6" r="1.8" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="6.5" cy="14" r="1.8" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
-          </button>
-          <div class="popover" id="settingsPop" hidden>
-            <label>Sampling <select id="sampling"><option value="recommended">Recommended</option><option value="greedy">Greedy (repeatable)</option></select></label>
-            <label>Max answer length <span><input type="number" id="maxTokens" value="512" min="16" max="3000" step="16"> tokens</span></label>
-          </div>
-        </div>
-        <span class="spacer"></span>
-        <button id="stop" class="icon round stop" type="button" title="Stop" disabled hidden>
-          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="6" width="8" height="8" rx="1.5" fill="currentColor"/></svg>
-        </button>
-        <button id="send" class="icon round send" type="button" title="Send (Enter)" disabled>
-          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5 9l5-5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
-      </div>
+      <button id="settingsBtn" class="icon phone-only" type="button" title="Sampling and answer length" aria-expanded="false" aria-controls="settings">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h8M15 6h1M4 14h1M8 14h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="13.5" cy="6" r="1.8" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="6.5" cy="14" r="1.8" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+      </button>
+      <button id="stop" class="icon round stop" type="button" title="Stop" disabled hidden>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="6" width="8" height="8" rx="1.5" fill="currentColor"/></svg>
+      </button>
+      <button id="send" class="icon round send" type="button" title="Send (Enter)" disabled>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5 9l5-5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
     </div>
-    <div class="disclaimer"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 7V5.5a3 3 0 0 1 6 0V7" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="4" y="7" width="8" height="6" rx="1.4" fill="currentColor"/></svg>Runs entirely on this device. AI can make mistakes.</div>
+    <div class="settings" id="settings">
+      <label class="chip-toggle" title="The model reasons step by step before answering (slower, often better for maths and logic)"><input type="checkbox" id="thinking"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a5 5 0 0 0-3 9v2h6v-2a5 5 0 0 0-3-9zM8 17h4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Think</span></label>
+      <label>Sampling <select id="sampling"><option value="recommended">recommended</option><option value="greedy">greedy (repeatable)</option></select></label>
+      <label>Max length <input type="number" id="maxTokens" value="512" min="16" max="3000" step="16"> tokens</label>
+      <span class="private"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 7V5.5a3 3 0 0 1 6 0V7" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="4" y="7" width="8" height="6" rx="1.4" fill="currentColor"/></svg>Runs on this device</span>
+    </div>
   </div>
 </footer>
 <script type="module" src="main.mjs"></script>
