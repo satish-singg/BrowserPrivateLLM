@@ -31,6 +31,10 @@ cp "$BPL_BUILD/engine_scalar.wasm" "$BPL_BUILD/engine_simd.wasm" "$SITE/build/"
 cp "$BPL_ROOT/tools/pages/_headers" "$BPL_ROOT/tools/pages/_redirects" "$SITE/"
 touch "$SITE/.nojekyll"
 COMMIT="$(git -C "$BPL_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+# the page asks for this build's style and script by version, so no cache can hand it an older one
+V="${COMMIT:0:12}"
+sed -i.bak -e "s#href=\"style.css\"#href=\"style.css?v=$V\"#" -e "s#src=\"main.mjs\"#src=\"main.mjs?v=$V\"#" "$SITE/index.html" && rm -f "$SITE/index.html.bak"
+grep -q "style.css?v=$V" "$SITE/index.html" && grep -q "main.mjs?v=$V" "$SITE/index.html" || { echo "[11_build_site] FAILED: could not version style.css and main.mjs in index.html"; exit 1; }
 python3 - "$SITE" "$COMMIT" <<'PY'
 import hashlib, json, os, sys
 site, commit = sys.argv[1], sys.argv[2]

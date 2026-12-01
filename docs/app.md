@@ -26,6 +26,7 @@ The same app is published at https://quantum-rishi.in on Cloudflare Pages (proje
 | File | Purpose |
 |---|---|
 | `_headers` | On every file: the same Content-Security-Policy, cross-origin isolation (COOP `same-origin`, COEP `require-corp`, which WebAssembly threads require), nosniff, no referrer, and a Permissions-Policy that turns off camera, microphone and location. From `tools/pages/_headers` |
+| | Every page, script, style and engine file is revalidated on each visit (`Cache-Control: no-cache`; an unchanged file costs a 304), and the page asks for its style and main script with the build's commit as `?v=`, so an update never mixes new and old files |
 | `_redirects` | Old `/app/` addresses go to `/` |
 | `index.html`, the modules, `style.css`, `og.png` | The app (`app/` of the repository) at the root of the site |
 | `build/engine_*.wasm` | The two engine builds, which the app loads from `../build/` (that is, `/build/`) |

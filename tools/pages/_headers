@@ -12,4 +12,15 @@
   Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
 
 /build/*.wasm
-  Cache-Control: public, max-age=3600
+  Cache-Control: no-cache
+
+# The page, its scripts and its styles are checked for a new version on every visit (a quick 304 when
+# unchanged), so an update never mixes a new page with an old cached script or style
+/
+  Cache-Control: no-cache
+/*.html
+  Cache-Control: no-cache
+/*.mjs
+  Cache-Control: no-cache
+/*.css
+  Cache-Control: no-cache
