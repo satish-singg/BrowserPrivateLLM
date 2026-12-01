@@ -2,7 +2,8 @@
 # workflow has passed on main, or by hand (Run workflow). The site is built by scripts/11_build_site.sh from
 # the commit the tests ran on; its _headers file sets the security policy and cross-origin isolation.
 # Needs the repository secrets CLOUDFLARE_API_TOKEN (permission: Account / Cloudflare Pages / Edit) and
-# CLOUDFLARE_ACCOUNT_ID; without them the deploy step is skipped.
+# CLOUDFLARE_ACCOUNT_ID; without them the deploy step is skipped (with a warning after the tests, and as a
+# failure when the workflow is run by hand).
 name: deploy
 on:
   workflow_run:
@@ -39,4 +40,7 @@ jobs:
           npx --yes wrangler@4 pages deploy build/site --project-name=quantum-rishi --branch=main --commit-dirty=true
       - name: Secrets missing
         if: env.CLOUDFLARE_API_TOKEN == '' || env.CLOUDFLARE_ACCOUNT_ID == ''
-        run: echo "::warning::CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is not set; the site was built but not deployed."
+        run: |
+          echo "::warning::CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is not set as a repository secret; the site was built but not deployed."
+          # a run started by hand is meant to deploy: fail it, so a green run always means the site is live
+          if [[ "${{ github.event_name }}" == workflow_dispatch ]]; then exit 1; fi
