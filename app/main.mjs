@@ -2,6 +2,9 @@
 import { QWEN3_SAMPLING, splitThinking, messageWithFiles, decodeAttachment, ATTACH_LIMITS } from './chat.mjs';
 import { parseMarkdown, toDom } from './markdown.mjs';
 
+// The site's own address: Cloudflare's project address forwards to it (preview deployments do not).
+if (location.hostname === 'quantum-rishi.pages.dev') location.replace(`https://quantum-rishi.in${location.pathname.replace(/^\/app(\/|$)/, '/')}${location.search}`);
+
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 const worker = new Worker(new URL('./worker.mjs', import.meta.url), { type: 'module' });
