@@ -7,7 +7,8 @@
 #   * the tiny models' fixtures (Qwen3's qwen2 and SmolLM's smollm pre-tokenizer), when
 #     scripts/02_build_reference.sh has written them;
 #   * llama.cpp's StarCoder and Refact test vocabularies (split as smollm, without some single bytes, as
-#     SmolLM2's) on llama.cpp's own cases, and text with the missing bytes against llama.cpp;
+#     SmolLM2's) on llama.cpp's own cases, text with the missing bytes, and an irregular vocabulary
+#     (tools/reference/make_odd_vocab.py), all against llama.cpp;
 #   * every fetched chat model on its own GGUF vocabulary against the fixture of its tokenizer, when
 #     scripts/01_fetch_models.sh and 02_build_reference.sh have run (the phase 3 gate on Qwen3-0.6B).
 # Needs scripts/00_setup.sh (Zig, Node.js) and scripts/02_build_reference.sh (Python packages, llama.cpp);
@@ -101,6 +102,11 @@ for v in starcoder refact; do
 done
 "$EXE" cases "$OUT/starcoder.vocab.bin" "$BPL_ROOT/tests/tokenizer/starcoder_missing_bytes.inp" "$BPL_ROOT/tests/tokenizer/starcoder_missing_bytes.out" \
   "bytes the StarCoder vocabulary has no token for"
+# an irregular vocabulary (an ASCII byte without a token, an ordinary token outside the byte mapping, a
+# repeated merge, a merge that can never apply), taken as llama.cpp takes it
+"$PY" "$BPL_ROOT/tools/reference/make_odd_vocab.py" "$LLAMA_DIR" "$OUT/odd_vocab.gguf" > /dev/null
+vectors "$OUT/odd_vocab.vocab.bin" vocab "$LLAMA_DIR" "$OUT/odd_vocab.gguf"
+"$EXE" cases "$OUT/odd_vocab.vocab.bin" "$BPL_ROOT/tests/tokenizer/odd_vocab.inp" "$BPL_ROOT/tests/tokenizer/odd_vocab.out" "irregular vocabulary"
 
 # 7. Fetched chat models on their own vocabulary
 ran=0

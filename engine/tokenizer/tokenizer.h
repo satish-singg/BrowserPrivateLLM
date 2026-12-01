@@ -47,10 +47,14 @@ typedef struct bpl_tok bpl_tok;
 size_t bpl_tok_mem_bytes(const bpl_vocab_src *v);
 
 // Build the tokenizer in mem (8-byte aligned, at least bpl_tok_mem_bytes). The source arrays are not
-// referenced afterwards. Returns BPL_OK, or BPL_E_VOCAB naming no detail: malformed offsets, a token type
-// out of range, an ordinary token outside the byte mapping, a byte without a token, or a merge whose
-// parts or result are not ordinary tokens, or that repeats an earlier merge.
+// referenced afterwards. The vocabulary is taken as llama.cpp takes it: an ordinary token outside the byte
+// mapping can never be produced (it is kept for decoding), a byte without a token gives no token, a merge
+// that can never apply is left out and a repeated one keeps its first rank. Returns BPL_OK, or BPL_E_VOCAB
+// for malformed offsets, a token type out of range, a merge that is not two parts, or more than 128 bytes
+// without a token (not a byte-level vocabulary); bpl_tok_init_error() then says which.
 int bpl_tok_init(void *mem, size_t mem_bytes, const bpl_vocab_src *v, bpl_tok **out);
+// Why the last bpl_tok_init returned BPL_E_VOCAB (empty after a success). One thread at a time initialises.
+const char *bpl_tok_init_error(void);
 
 uint32_t bpl_tok_n_tokens(const bpl_tok *t);
 

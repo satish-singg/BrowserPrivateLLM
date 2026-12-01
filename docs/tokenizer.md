@@ -18,7 +18,7 @@
      ```text
      's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
      ```
-3. **Byte-level BPE.** Each piece's UTF-8 bytes start as single-byte tokens and are merged lowest rank first, leftmost on ties, with a heap and lazy invalidation, so long pieces (a run of 60,000 spaces) take O(n log n). A vocabulary may have no token for a few bytes: SmolLM2's, like StarCoder's, lacks 0xC0, 0xC1, 0xF1 and 0xF5-0xFF, which valid UTF-8 never contains except 0xF1, the lead byte of the unassigned planes 4 to 7. Such a byte takes part in no merge and gives no token, as in llama.cpp; its continuation bytes are encoded as usual.
+3. **Byte-level BPE.** Each piece's UTF-8 bytes start as single-byte tokens and are merged lowest rank first, leftmost on ties, with a heap and lazy invalidation, so long pieces (a run of 60,000 spaces) take O(n log n). A vocabulary may have no token for some bytes (StarCoder's lacks 0xC0, 0xC1, 0xF1 and 0xF5-0xFF, which valid UTF-8 never contains except 0xF1, the lead byte of the unassigned planes 4 to 7). Such a byte takes part in no merge and gives no token, as in llama.cpp; its continuation bytes are encoded as usual.
 
 ## Unicode data
 
@@ -33,7 +33,7 @@ Before writing the header the generator checks every one of the 1,112,064 code p
 
 ## Vocabulary and memory
 
-`bpl_tok_init` takes the vocabulary as GGUF stores it (`tokenizer.ggml.tokens`, `.token_type`, `.merges`) and builds its tables in caller memory; the source arrays can be freed afterwards. Ordinary tokens are stored in the GPT-2 byte-to-character mapping and are unmapped to bytes; added tokens are raw text. The vocabulary is refused (`BPL_E_VOCAB`) if an offset table is malformed, a type is out of range, an ordinary token is outside the mapping, an ASCII byte or more than 32 bytes have no token, or a merge's parts or result are not ordinary tokens or a merge repeats.
+`bpl_tok_init` takes the vocabulary as GGUF stores it (`tokenizer.ggml.tokens`, `.token_type`, `.merges`) and builds its tables in caller memory; the source arrays can be freed afterwards. Ordinary tokens are stored in the GPT-2 byte-to-character mapping and are unmapped to bytes; added tokens are raw text. The vocabulary is taken as llama.cpp takes it: an ordinary token outside the mapping can never come out of encoding (it keeps its text for decoding), a byte without a token gives no token, a merge that can never apply is left out, and a repeated merge keeps its first rank. It is refused (`BPL_E_VOCAB`, with the reason from `bpl_tok_init_error()`) only if an offset table is malformed, a type is out of range, a merge is not two parts, or more than 128 bytes have no token (not a byte-level vocabulary).
 
 | | Qwen3 (151,936 tokens, 151,387 merges) |
 | --- | --- |

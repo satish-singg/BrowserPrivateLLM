@@ -61,7 +61,7 @@ static bpl_tok *load_vocab(const char *path) {
     bpl_tok *t = NULL;
     double t0 = now();
     int rc = bpl_tok_init(mem, mb, &v, &t);
-    if (rc != BPL_OK) { fprintf(stderr, "%s: bpl_tok_init failed (%d)\n", path, rc); exit(1); }
+    if (rc != BPL_OK) { fprintf(stderr, "%s: bpl_tok_init failed (%d): %s\n", path, rc, bpl_tok_init_error()); exit(1); }
     if ((rc = bpl_tok_set_pre(t, (int) pre)) != BPL_OK) { fprintf(stderr, "%s: pre-tokenizer %u refused (%d)\n", path, pre, rc); exit(1); }
     // the tokenizer must not depend on the source arrays: wipe them
     memset((void *) v.tok_off, 0xAB, 4 * ((size_t) v.n_tokens + 1)); memset((void *) v.tok_type, 0xAB, 4 * (size_t) v.n_tokens);

@@ -14,7 +14,7 @@ mkdir -p "$BPL_BUILD"
 KDIR="$BPL_ROOT/engine/kernels"
 SRC_HASH="$(cat "$BPL_ROOT"/engine/*/*.c "$BPL_ROOT"/engine/*/*.h | bpl_sha256 | cut -c1-16)"   # every engine source and header
 TOK_EXPORTS=""
-for f in bpl_tok_mem_bytes bpl_tok_init bpl_tok_set_pre bpl_tok_n_tokens bpl_tok_type bpl_tok_token_bytes bpl_tok_find_added \
+for f in bpl_tok_mem_bytes bpl_tok_init bpl_tok_init_error bpl_tok_set_pre bpl_tok_n_tokens bpl_tok_type bpl_tok_token_bytes bpl_tok_find_added \
          bpl_tok_scratch_bytes bpl_tok_max_ids bpl_tok_encode bpl_tok_nfc_scratch_bytes bpl_tok_nfc \
          bpl_utf8_stream_push bpl_utf8_stream_finish; do TOK_EXPORTS+=" -Wl,--export=$f"; done
 ENGINE_EXPORTS="$TOK_EXPORTS"

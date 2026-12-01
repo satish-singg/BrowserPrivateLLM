@@ -42,7 +42,11 @@ if (!memBytes) throw new Error('bpl_tok_mem_bytes refused the vocabulary');
 const tokMem = alloc(memBytes), outTok = alloc(4);
 const t0 = performance.now();
 const rc = ex.bpl_tok_init(tokMem, memBytes, src, outTok);
-if (rc !== 0) throw new Error(`bpl_tok_init failed (${rc})`);
+if (rc !== 0) {
+  const u8 = new Uint8Array(ex.memory.buffer), w = ex.bpl_tok_init_error();
+  let e = w; while (u8[e]) e++;
+  throw new Error(`bpl_tok_init failed (${rc}): ${Buffer.from(u8.subarray(w, e)).toString()}`);
+}
 const tok = dv().getUint32(outTok, true);
 if (ex.bpl_tok_set_pre(tok, pre) !== 0) throw new Error(`pre-tokenizer ${pre} refused`);
 console.log(`vocab ${vocabPath}: ${nTok} tokens, ${nMerge} merges, ${(memBytes / 1048576).toFixed(1)} MiB, init ${(performance.now() - t0).toFixed(0)} ms (WebAssembly)`);

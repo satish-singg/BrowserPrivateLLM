@@ -264,7 +264,7 @@ export class Engine {
     if (!tb) throw new EngineError('malformed tokenizer vocabulary');
     const tm = this.alloc(tb, 8), tp = this.alloc(4, 4);
     const rc = x.bpl_tok_init(tm, tb, src, tp);
-    if (rc) throw new EngineError(`tokenizer init failed (status ${rc})`);
+    if (rc) throw new EngineError(`this model's tokenizer cannot be used (status ${rc}${rc === -18 ? `: ${this.str(x.bpl_tok_init_error())}` : ''})`);
     this.tok = this.dv.getUint32(tp, true);
     this.nTokens = toks.n;
     // the pre-tokenizer named by the file (tokenizer.ggml.pre): qwen2 (Qwen3) or smollm (SmolLM2)

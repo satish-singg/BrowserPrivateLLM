@@ -281,6 +281,24 @@ static i32 merge_slot(const bpl_tok *t, i32 a, i32 b) {
     }
 }
 
+// why the last bpl_tok_init refused its vocabulary (one thread at a time initialises)
+static char g_why[120];
+
+static int refuse(const char *msg, u32 at) {
+    u32 o = 0;
+    for (; *msg && o < sizeof g_why - 16; msg++) g_why[o++] = *msg;
+    if (at != (u32) -1) {
+        char d[12]; u32 nd = 0;
+        do { d[nd++] = (char) ('0' + at % 10); at /= 10; } while (at);
+        g_why[o++] = ' ';
+        while (nd) g_why[o++] = d[--nd];
+    }
+    g_why[o] = 0;
+    return BPL_E_VOCAB;
+}
+
+const char *bpl_tok_init_error(void) { return g_why; }
+
 typedef struct { size_t raw, raw_off, type, hash, mkey, mrank, mid, added, tmp, total; u32 hcap, mcap, maxlen; } layout;
 
 static int plan(const bpl_vocab_src *v, layout *L) {
@@ -352,11 +370,12 @@ static int is_pad_placeholder(const u8 *p, u32 n, u32 id) {
 }
 
 int bpl_tok_init(void *mem, size_t mem_bytes, const bpl_vocab_src *v, bpl_tok **out) {
+    g_why[0] = 0;
     if (!out) return BPL_E_RANGE;
     *out = 0;                                           // stays NULL on every failure
     if (!v) return BPL_E_RANGE;
     layout L;
-    if (!plan(v, &L)) return BPL_E_VOCAB;
+    if (!plan(v, &L)) return refuse("malformed token or merge offsets, or too many tokens", (u32) -1);
     if (!mem || ((uintptr_t) mem & 7) || mem_bytes < L.total) return BPL_E_SCRATCH;
     u8 *base = (u8 *) mem;
     for (size_t i = 0; i < L.total; i++) base[i] = 0;
@@ -367,40 +386,49 @@ int bpl_tok_init(void *mem, size_t mem_bytes, const bpl_vocab_src *v, bpl_tok **
     t->hash = (u32 *) (base + L.hash); t->merge_key = (u64 *) (base + L.mkey); t->merge_rank = (u32 *) (base + L.mrank);
     t->merge_id = (i32 *) (base + L.mid); t->added = (i32 *) (base + L.added); t->tmp = base + L.tmp;
 
-    // token bytes and the hash
+    // token bytes and the hash. As in llama.cpp, the vocabulary is taken as it is: an ordinary token whose
+    // text is outside the byte mapping can never come out of encoding, so it keeps its text (for decoding)
+    // and is left out of the lookup; a repeated token keeps the first id
     u32 o = 0;
     for (u32 id = 0; id < v->n_tokens; id++) {
         i32 ty = v->tok_type[id];
-        if (ty < BPL_TOK_NORMAL || ty > BPL_TOK_BYTE) return BPL_E_VOCAB;
+        if (ty < BPL_TOK_NORMAL || ty > BPL_TOK_BYTE) return refuse("token type out of range at token", id);
         t->type[id] = ty;
         const u8 *p = v->tok_text + v->tok_off[id];
         u32 n = v->tok_off[id + 1] - v->tok_off[id];
         t->raw_off[id] = o;
+        int reachable = 1;
         if (is_added_type(ty)) {
             for (u32 i = 0; i < n; i++) t->raw[o + i] = p[i];
             o += n;
         } else {
             i32 r = unmap(p, n, t->raw + o);
-            if (r < 0) return BPL_E_VOCAB;
-            o += (u32) r;
+            if (r < 0) {
+                for (u32 i = 0; i < n; i++) t->raw[o + i] = p[i];
+                o += n;
+                reachable = 0;
+            } else {
+                o += (u32) r;
+            }
         }
         u32 rn = o - t->raw_off[id];
         t->raw_off[id + 1] = o;
-        if (tok_lookup(t, t->raw + t->raw_off[id], rn, is_added_type(ty)) >= 0) continue;   // keep the first
+        if (!reachable || tok_lookup(t, t->raw + t->raw_off[id], rn, is_added_type(ty)) >= 0) continue;
         u32 h = hash_bytes(t->raw + t->raw_off[id], rn, (u32) is_added_type(ty));
         u32 i = h & t->hash_mask;
         while (t->hash[i]) i = (i + 1) & t->hash_mask;
         t->hash[i] = id + 1;
     }
-    // a vocabulary may lack some single bytes (StarCoder-style ones, SmolLM2's among them, have no token for
-    // 0xC0, 0xC1, 0xF1 and 0xF5-0xFF); such a byte takes part in no merge and gives no token, as in llama.cpp
-    // and the Hugging Face tokenizer. Most bytes must be there, or this is not a byte-level vocabulary.
+    // a vocabulary may lack some single bytes (StarCoder-style ones, SmolLM2's among them); such a byte takes
+    // part in no merge and gives no token, as in llama.cpp and the Hugging Face tokenizer. Most bytes must be
+    // there, or this is not a byte-level vocabulary.
     u32 missing = 0;
     for (u32 b = 0; b < 256; b++) {
         u8 one = (u8) b;
         t->byte_id[b] = tok_lookup(t, &one, 1, 0);
-        if (t->byte_id[b] < 0 && (b < 0x80 || ++missing > 32)) return BPL_E_VOCAB;
+        if (t->byte_id[b] < 0) missing++;
     }
+    if (missing > 128) return refuse("not a byte-level vocabulary: single bytes without a token:", missing);
 
     // matchable added tokens, grouped by first byte, longest first
     u32 na = 0;
@@ -427,20 +455,24 @@ int bpl_tok_init(void *mem, size_t mem_bytes, const bpl_vocab_src *v, bpl_tok **
         u32 n = v->merge_off[r + 1] - v->merge_off[r], sp = n, nsp = 0;
         for (u32 i = 0; i < n; i++)
             if (p[i] == ' ') { sp = i; nsp++; }
-        if (nsp != 1 || sp == 0 || sp == n - 1 || sp > L.maxlen || n - sp - 1 > L.maxlen) return BPL_E_VOCAB;
+        if (nsp != 1 || sp == 0 || sp == n - 1 || sp > L.maxlen || n - sp - 1 > L.maxlen) return refuse("malformed merge (not two parts) at rank", r);
+        // a merge that can never apply (a part or the result not a reachable token) is left out, and a
+        // repeated merge keeps its first rank, as in llama.cpp
         i32 la = unmap(p, sp, t->tmp);
-        if (la < 0) return BPL_E_VOCAB;
+        if (la < 0) continue;
         i32 lb = unmap(p + sp + 1, n - sp - 1, t->tmp + la);
-        if (lb < 0) return BPL_E_VOCAB;
+        if (lb < 0) continue;
         i32 a = tok_lookup(t, t->tmp, (size_t) la, 0), b = tok_lookup(t, t->tmp + la, (size_t) lb, 0);
         i32 c = tok_lookup(t, t->tmp, (size_t) (la + lb), 0);
-        if (a < 0 || b < 0 || c < 0) return BPL_E_VOCAB;
+        if (a < 0 || b < 0 || c < 0) continue;
         u64 key = ((u64) (u32) (a + 1) << 32) | (u32) b;
         u32 i = hash_u64(key) & t->merge_mask;
+        int seen = 0;
         while (t->merge_key[i]) {
-            if (t->merge_key[i] == key) return BPL_E_VOCAB;   // a repeated merge
+            if (t->merge_key[i] == key) { seen = 1; break; }
             i = (i + 1) & t->merge_mask;
         }
+        if (seen) continue;
         t->merge_key[i] = key; t->merge_rank[i] = r; t->merge_id[i] = c;
     }
     t->magic = TOK_MAGIC;
