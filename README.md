@@ -2,6 +2,8 @@
 
 **Try it: [quantum-rishi.in](https://quantum-rishi.in)** (a desktop browser with about 2 GB of free memory; the model downloads once, 378 or 610 MiB).
 
+By [Satish Kumar Singh](https://www.linkedin.com/in/satishsing).
+
 A from-scratch CPU inference engine for GGUF language models, compiled to WebAssembly, that runs in a browser tab with no server, no GPU and no API key. The goals are numerical parity with llama.cpp that anyone can check, privacy controls the browser enforces rather than promises, and local document retrieval with the same engine.
 
 The first target model is Qwen3-0.6B. The kernels are C (`wasm_simd128.h` intrinsics) built by `zig cc` for `wasm32-freestanding` with no libc and no libm; the same source also builds natively for parity tests.

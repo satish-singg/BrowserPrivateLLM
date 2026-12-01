@@ -43,7 +43,9 @@ svg { width: 18px; height: 18px; flex: none; }
 .status.ready .dot { background: #34a37a; box-shadow: 0 0 0 3px color-mix(in srgb, #34a37a 22%, transparent); }
 .status.busy .dot { background: #d79b2b; animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
-.top-actions { display: flex; gap: 6px; }
+.top-actions { display: flex; gap: 6px; align-items: center; }
+.icon-link { color: var(--muted); padding: 7px 9px; border-radius: 10px; display: inline-flex; }
+.icon-link:hover { color: #0a66c2; background: var(--surface-2); }
 
 main { max-width: 880px; margin: 0 auto; padding: 20px 16px 200px; }
 
@@ -82,6 +84,9 @@ main { max-width: 880px; margin: 0 auto; padding: 20px 16px 200px; }
 .engine { margin-top: 12px; font-size: 12px; color: var(--faint); }
 .credits { margin-top: 4px; font-size: 12px; color: var(--faint); }
 .credits a { color: var(--muted); }
+.credits.author { margin-top: 10px; font-size: 13px; color: var(--muted); }
+.credits.author a { color: var(--accent); font-weight: 600; text-decoration: none; }
+.credits.author a:hover { text-decoration: underline; }
 @media (max-width: 640px) { .options { grid-template-columns: 1fr; } .card { grid-template-columns: 1fr; } .card .actions { grid-row: auto; grid-column: 1; order: 1; } .brand span { display: none; } .suggestions { grid-template-columns: 1fr; } }
 
 /* empty state */
