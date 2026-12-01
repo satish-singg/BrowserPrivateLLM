@@ -23,7 +23,9 @@ const HOST_BYTES = 128 << 20;     // memory outside the engine's: a read chunk w
 // Where to cut UTF-8 text b for the tokenizer: the end of each piece (the last is b.length). Pieces are about
 // chunk bytes and never more than max. A cut is made only where both pre-tokenizers already end a piece and
 // nothing joins across it, so encoding the pieces gives the ids of the whole text:
-//   * after a line break followed by a character other than whitespace (atNewline);
+//   * after a line break that follows a character other than whitespace and precedes one (atNewline): a
+//     longer run of whitespace ending in a line break ("\n\n") is one piece at the end of a text in the
+//     GPT-2 split (smollm) but two before a word;
 //   * before a space that follows a printable ASCII character and precedes an ASCII letter (atSpace): the
 //     space starts the next piece, and NFC never composes across it;
 // the host turns a kind off when an added token of the vocabulary spans it. A run of max bytes with no such
@@ -32,7 +34,7 @@ const HOST_BYTES = 128 << 20;     // memory outside the engine's: a read chunk w
 export function encodeCuts(b, chunk, max, atNewline = true, atSpace = true) {
   const isWs = (c) => c === 0x20 || (c >= 0x09 && c <= 0x0d);
   const isAlpha = (c) => (c | 0x20) >= 0x61 && (c | 0x20) <= 0x7a;
-  const safe = (k) => (atNewline && b[k - 1] === 0x0a && !isWs(b[k])) ||
+  const safe = (k) => (atNewline && b[k - 1] === 0x0a && k >= 2 && !isWs(b[k - 2]) && !isWs(b[k])) ||
     (atSpace && b[k] === 0x20 && b[k - 1] > 0x20 && b[k - 1] < 0x7f && isAlpha(b[k + 1]));
   const cuts = [];
   for (let s = 0; s < b.length;) {

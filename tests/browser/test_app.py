@@ -344,8 +344,10 @@ try:
         st5 = chat(page, "And again", 2)
         reused4 = int(st5.split("prompt ")[1].split(" tokens")[0]) - int(st5.split("(")[1].split(" read in")[0])
         prompt4 = int(st4.split("prompt ")[1].split(" tokens")[0])
-        check("16 tokens" in st4 and prompt4 > 20 and reused4 > prompt4,
-              f"two turns with the SmolLM2 chat format (its default system message in the prompt; the second reuses the first: {reused4} > {prompt4}): [{st4}]")
+        # the tiny model answers with line breaks; encoded again with the history, the prompt's last line break
+        # and the answer's join into two-line-break tokens, so the cache matches up to the prompt's last token
+        check("16 tokens" in st4 and prompt4 > 20 and reused4 >= prompt4 - 1,
+              f"two turns with the SmolLM2 chat format (its default system message in the prompt; the second reuses the first prompt: {reused4} of {prompt4}): [{st4}]")
 
         check(not errors, f"no errors on the page ({errors[:3]})")
         browser.close()

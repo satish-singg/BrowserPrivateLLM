@@ -7,7 +7,7 @@ attention (4 query heads, 2 KV heads, head size 16 stated in the file), NEOX RoP
 output head, the qwen2 pre-tokenizer and the Qwen3 special tokens.
 --arch llama: the layout of SmolLM2: the same without QK-Norm, head size width / heads (not stated), RoPE
 base 1e5 (NORM rotation in llama.cpp), the smollm pre-tokenizer, SmolLM2's first special tokens, and, as
-in SmolLM2's vocabulary, no token for the bytes 0xC0, 0xC1, 0xF1 and 0xF5-0xFF.
+in SmolLM2's vocabulary, no token for the bytes 0xC0, 0xC1, 0xF1 and 0xF5-0xFF and a token for two line breaks.
 
 Also writes OUT.tokenizer.json, the same vocabulary in Hugging Face tokenizers format (qwen3: NFC
 normaliser and the Qwen2 split pattern; llama: no normaliser, individual digits, then the GPT-2 split of
@@ -50,7 +50,13 @@ if LLAMA:   # SmolLM2's vocabulary has no token for these bytes (0xC0, 0xC1, 0xF
     syms = [s for b, s in enumerate(syms) if not (b in (0xC0, 0xC1, 0xF1) or b >= 0xF5)]
 merges = ["Ġ t", "h e", "Ġt he", "i n", "Ġ a", "e r", "o n", "Ġ s", "r e", "Ġ w", "a t", "e n", "Ġ o", "Ġ c", "i s",
           "o r", "Ġ b", "Ġ f", "a n", "Ġa n", "Ġ m", "Ġ p", "i t", "Ġ h", "e s", "Ġ d", "a l", "Ġ i", "in g", "Ġ l"]
+# as in SmolLM2's vocabulary, two line breaks are one token (the last ordinary one, as the Hugging Face
+# tokenizer numbers added tokens after the vocabulary). Its embedding row comes from its own generator and
+# every other token keeps the embedding it has without it, so the other weights are unchanged.
+extra = ["\u010a \u010a"] if LLAMA else []
+merges += extra
 tokens = syms + ["".join(m.split()) for m in merges]
+extra_at = len(tokens) - len(extra)
 types = [gguf.TokenType.NORMAL] * len(tokens)
 specials = [("<|endoftext|>", gguf.TokenType.CONTROL), ("<|im_start|>", gguf.TokenType.CONTROL), ("<|im_end|>", gguf.TokenType.CONTROL)]
 specials += [("<repo_name>", gguf.TokenType.CONTROL), ("<file_sep>", gguf.TokenType.CONTROL)] if LLAMA else \
@@ -91,8 +97,11 @@ w.add_bos_token_id(first_special)
 w.add_add_bos_token(False)
 
 
-def q8(name, rows, cols, std):
+def q8(name, rows, cols, std, extra_rows=0, extra_at=0):
     m = (rng.standard_normal((rows, cols)) * std).astype(np.float32)
+    if extra_rows:
+        x = (np.random.default_rng(a.seed + 1).standard_normal((extra_rows, cols)) * std).astype(np.float32)
+        m = np.concatenate([m[:extra_at], x, m[extra_at:]])
     if a.f32:
         w.add_tensor(name, m)
     else:
@@ -103,7 +112,7 @@ def norm(name, n):
     w.add_tensor(name, (1.0 + 0.1 * rng.standard_normal(n)).astype(np.float32))
 
 
-q8("token_embd.weight", V, D, 1.0)
+q8("token_embd.weight", V - len(extra), D, 1.0, len(extra), extra_at)
 for i in range(L):
     p = f"blk.{i}."
     norm(p + "attn_norm.weight", D)

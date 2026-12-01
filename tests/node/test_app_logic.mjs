@@ -164,7 +164,8 @@ print(json.dumps([t.render(messages=m, add_generation_prompt=True, bos_token="<|
   const b = te.encode(text);
   const all = encodeCuts(b, 64, 256), noNl = encodeCuts(b, 64, 256, false, true), noSp = encodeCuts(b, 64, 256, true, false);
   const okEnd = (c, buf = b) => c[c.length - 1] === buf.length && c.every((e, i) => e > (i ? c[i - 1] : 0));
-  const atNl = (e) => b[e - 1] === 0x0a && !(b[e] === 0x20 || (b[e] >= 9 && b[e] <= 13));
+  const ws = (c) => c === 0x20 || (c >= 9 && c <= 13);
+  const atNl = (e) => b[e - 1] === 0x0a && !ws(b[e - 2]) && !ws(b[e]);
   const atSp = (e) => b[e] === 0x20 && b[e - 1] > 0x20 && b[e - 1] < 0x7f && /[A-Za-z]/.test(String.fromCharCode(b[e + 1]));
   const inner = (c) => c.slice(0, -1);
   check(okEnd(all) && okEnd(noNl) && okEnd(noSp) && inner(all).every((e) => atNl(e) || atSp(e)) &&
