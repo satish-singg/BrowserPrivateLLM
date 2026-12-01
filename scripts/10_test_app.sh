@@ -8,8 +8,19 @@
 # browser part is skipped, unless BPL_REQUIRE_BROWSER=1 (as in CI), which makes it a failure. Needs scripts/02_build_reference.sh --tiny-only
 # (tiny model, Python packages, llama.cpp) and Google Chrome or Chromium; installs the Playwright Python
 # package into .venv on first use (it drives the installed Chrome; no browser download).
+#   bash scripts/10_test_app.sh             the tests above (no internet needed)
+#   bash scripts/10_test_app.sh --online    also the real downloads from Hugging Face under the site's
+#                                           Content-Security-Policy: every pinned file's first and last
+#                                           64 KiB through its redirects, then the smallest model downloaded,
+#                                           SHA-256 verified, loaded and asked one question by the app
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 bpl_log_start 10_test_app
+ONLINE=0
+case "${1:-}" in
+  --online) ONLINE=1 ;;
+  "") ;;
+  *) echo "usage: bash scripts/10_test_app.sh [--online]"; exit 2 ;;
+esac
 bpl_need_node
 PY="$BPL_VENV/bin/python"
 LLAMA_SHA="$(python3 -c "import json; print(json.load(open('$BPL_ROOT/config/models.json'))['llama_cpp']['commit'])")"
@@ -47,4 +58,8 @@ if [[ -z "$CHROME" || "$CHROME" == bundled ]]; then
 fi
 echo "[10_test_app] browser: $CHROME"
 "$PY" "$BPL_ROOT/tests/browser/test_app.py" "$BPL_ROOT" "$CHROME"
+if [[ "$ONLINE" == 1 ]]; then
+  echo "[10_test_app] real downloads from Hugging Face (needs the internet)"
+  "$PY" "$BPL_ROOT/tests/browser/test_hf_download.py" "$BPL_ROOT" "$CHROME"
+fi
 echo "[10_test_app] All app tests passed."

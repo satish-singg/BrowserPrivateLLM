@@ -97,7 +97,7 @@ BrowserPrivateLLM/
 | `07_bench.sh` | Kernel benchmark on every Qwen3-0.6B tensor shape (synthetic, and real tensors when the model is present) and 1-8 workers on a 272 MiB matrix; whole-model prompt and decode tokens/s with 1, 2, 4, ... threads on every fetched model (`--engine` or `--kernels` for one part) |
 | `08_test_model.sh` | GGUF reader against `inventory.json` (and fuzzed on the tiny models); the runtime layer-local and whole-model against llama.cpp for every model with reference data, natively and as WebAssembly; `--models ID,...` |
 | `09_serve_app.sh` | Builds the engine if needed and serves the app at `http://127.0.0.1:8080/app/` (`--port N`); says so if it is already being served |
-| `10_test_app.sh` | The app's logic in Node, then the whole app in headless Chrome with the tiny model |
+| `10_test_app.sh` | The app's logic in Node, then the whole app in headless Chrome with the tiny model; `--online` adds the real Hugging Face downloads under the site's Content-Security-Policy |
 | `11_build_site.sh` | Assembles the static site published at https://quantum-rishi.in in `build/site/` (`--serve N` previews it with a plain static server) |
 
 ## Documentation
