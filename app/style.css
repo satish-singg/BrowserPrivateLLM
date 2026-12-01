@@ -184,3 +184,51 @@ details.think .thought { padding: 0 14px 10px; color: var(--muted); font-size: 1
 .chip button { border: 0; background: none; color: var(--muted); padding: 0 6px; font-size: 15px; border-radius: 6px; }
 .chip button:hover { background: var(--surface-2); color: var(--ink); }
 .dropping .box { border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
+
+/* ---- Phones only. Everything below sits in phone-sized media rules, so laptops and desktops keep the
+   layout above unchanged. Three shapes: portrait phones (up to 640 px wide), small portrait phones (up to
+   380 px), and phones held sideways (a touch screen at most 500 px tall). ---- */
+@media (max-width: 640px) {
+  html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+  main { padding: 14px 14px 170px; }
+  #chat .msg { margin: 14px 0; scroll-margin-bottom: 170px; }
+  #chat .user { max-width: 88%; padding: 9px 15px; border-radius: 18px; }
+  #chat .assistant { line-height: 1.65; }
+  .codeblock pre { padding: 10px 12px; }
+  .codeblock pre code { font-size: 12.5px; }
+  .composer { padding-top: 14px; background: linear-gradient(to bottom, transparent, var(--bg) 14px); }
+  .composer-inner { padding: 0 10px max(6px, env(safe-area-inset-bottom)); }
+  /* the settings panel opens above the whole box, inside the screen */
+  .box { position: relative; border-radius: 22px; padding: 6px 6px 6px 12px; }
+  .settings-wrap { position: static; }
+  .popover { left: 8px; right: 8px; bottom: calc(100% + 8px); min-width: 0; }
+  .popover select, .popover input { font-size: 16px; }
+  .box textarea { max-height: 30vh; padding: 6px 2px 2px; }
+  .box-row { margin-top: 2px; gap: 2px; }
+  .disclaimer { margin-top: 5px; font-size: 11px; white-space: nowrap; }
+}
+@media (max-width: 380px) {
+  .top-inner { gap: 6px; padding: 8px 10px; }
+  .status { font-size: 12.5px; }
+  main { padding-left: 12px; padding-right: 12px; }
+  .composer-inner { padding-left: 8px; padding-right: 8px; }
+  .chip-toggle { padding: 0 10px; }
+  .setup h1 { font-size: 20px; }
+  .disclaimer { font-size: 10.5px; }
+}
+@media (pointer: coarse) and (max-height: 500px) {
+  /* sideways: the top bar scrolls away and the input is one line, so the chat keeps most of the screen */
+  .top { position: static; }
+  .top-inner { padding-top: 4px; padding-bottom: 4px; }
+  main { padding-top: 10px; padding-bottom: 96px; }
+  #chat .msg { scroll-margin-bottom: 96px; }
+  .empty { padding-top: 2vh; }
+  .composer { padding-top: 8px; background: linear-gradient(to bottom, transparent, var(--bg) 8px); }
+  .composer-inner { padding-bottom: max(6px, env(safe-area-inset-bottom)); }
+  .box { position: relative; display: flex; align-items: flex-end; gap: 4px; padding: 4px 4px 4px 12px; }
+  .box textarea { flex: 1 1 auto; width: auto; max-height: 28vh; padding: 8px 2px; }
+  .box-row { margin-top: 0; }
+  .settings-wrap { position: static; }
+  .popover { left: auto; right: 8px; bottom: calc(100% + 8px); }
+  .disclaimer { display: none; }
+}
