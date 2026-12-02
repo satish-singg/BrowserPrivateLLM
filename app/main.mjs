@@ -48,7 +48,13 @@ function placeProgress() {
 function request(type, fields = {}, label = '') {
   const rid = nextRid++;
   pending = { rid, op: type, label };
-  if (type === 'download' || type === 'load') { progressFor = fields.from === 'file' ? null : fields.id; placeProgress(); }
+  if (type === 'download' || type === 'load') {
+    // the progress, with Cancel, shows at once (before the first bytes arrive)
+    progressFor = fields.from === 'file' ? null : fields.id; placeProgress();
+    progressBox.hidden = false; rate = null;
+    $('progress').value = 0; $('progressFill').style.width = '0%';
+    $('progressText').textContent = `${type === 'download' ? 'Starting the download of' : 'Loading'} ${label || 'the model'}…`;
+  }
   worker.postMessage({ type, rid, ...fields });
   refresh();
   return rid;
@@ -74,11 +80,12 @@ function refresh() {
   $('input').disabled = !loaded;
   $('input').placeholder = loaded ? (TOUCH ? 'Message' : `Message ${loaded.short}  (Enter to send, Shift+Enter for a new line)`) : 'Load a model to start chatting';
   $('cancel').hidden = !(pending && (pending.op === 'download' || pending.op === 'load'));
+  progressBox.classList.toggle('running', !$('cancel').hidden);
   $('attachBtn').disabled = readingFiles;
   // the Think chip only for a model with a thinking mode (Qwen3; not SmolLM2)
   document.querySelector('.chip-toggle').hidden = !!loaded && !loaded.thinking;
   $('newChat').disabled = working || (!messages.length && !turn);
-  for (const b of $('storedRow').querySelectorAll('button')) b.disabled = working;
+  for (const b of $('storedRow').querySelectorAll('.card .actions button')) b.disabled = working;   // not Cancel
   $('file').disabled = working;
   $('setup').hidden = !(setupOpen || !loaded);
   $('closeSetup').hidden = !loaded;

@@ -98,7 +98,14 @@ def check(ok, what):
         failures.append(what)
 
 
+held = []                       # requests left unanswered while hold is set (a download in progress)
+hold = [False]
+
+
 def serve_model(route, request):
+    if hold[0]:
+        held.append(route)
+        return
     if not served:
         served.append("404")
         route.fulfill(status=404, body="not found")
@@ -307,6 +314,20 @@ try:
         check(True, "deleted from the browser's storage")
         # a download started from the model panel while another model is loaded: once it is stored, the new
         # model is loaded and the panel closes by itself
+        # while it downloads, the card shows its progress and an active Cancel (and not its own buttons);
+        # Cancel stops the download
+        hold[0] = True
+        page.get_by_role("button", name="Download", exact=True).click()
+        page.wait_for_function("() => { const c = document.getElementById('cancel'); return !c.hidden && !c.disabled && c.closest('.card'); }", timeout=30000)
+        own = page.locator("#storedRow .card[data-id='tiny-qwen3'] .actions").is_visible()
+        page.click("#cancel")
+        page.wait_for_function("() => document.getElementById('cancel').hidden", timeout=30000)
+        hold[0] = False
+        for r in held:
+            try: r.abort()
+            except Exception: pass
+        page.get_by_role("button", name="Download", exact=True).wait_for(timeout=10000)
+        check(not own, "while downloading, the model's card shows an active Cancel instead of its own buttons, and Cancel stops the download")
         page.evaluate("document.getElementById('modelInfo').textContent = ''")   # so the next load is seen
         page.get_by_role("button", name="Download", exact=True).click()
         page.wait_for_function("() => document.getElementById('modelInfo').textContent.includes('loaded in')", timeout=60000)

@@ -75,6 +75,8 @@ main { max-width: 880px; margin: 0 auto; padding: 20px 16px 200px; }
 .card .actions { display: flex; gap: 6px; grid-row: 1 / span 2; grid-column: 2; }
 .progress { margin-top: 14px; }
 .card .progress { grid-column: 1 / -1; margin-top: 6px; }
+/* while it downloads or loads, a card shows only its progress (its own buttons and bar are replaced by it) */
+.card:has(> .progress.running:not([hidden])) > .actions, .card:has(> .progress.running:not([hidden])) > .size { display: none; }
 .progress-row { display: flex; justify-content: space-between; align-items: center; font-size: 13.5px; color: var(--muted); margin-bottom: 6px; gap: 8px; }
 .bar { height: 8px; background: var(--surface-2); border-radius: 4px; overflow: hidden; }
 #progressFill { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
