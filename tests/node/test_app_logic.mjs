@@ -154,6 +154,20 @@ print(json.dumps([t.render(messages=m, add_generation_prompt=True, bos_token="<|
     return !f || m.url !== `${cfg.hf_endpoint}/${f.repo}/resolve/${f.revision}/${f.path}` || m.size !== f.size || m.sha256 !== f.sha256;
   });
   check(MODELS.length >= 2 && !bad.length, `every model in app/models.mjs matches its pin in config/models.json (${bad.map((m) => m.id).join(', ') || 'all'})`);
+  // the memory figures of the model cards: fp16 KV bytes per token and the trained context, against each
+  // fetched file's own metadata (reference/<id>/inventory.json)
+  const seen = [], wrong = [];
+  for (const m of MODELS) {
+    const inv = new URL(`../../reference/${m.id}/inventory.json`, import.meta.url);
+    if (!existsSync(inv)) continue;
+    const md = JSON.parse(readFileSync(inv, 'utf8')).metadata, arch = md['general.architecture'].value, v = (k) => md[`${arch}.${k}`]?.value;
+    const hd = v('attention.key_length') || v('embedding_length') / v('attention.head_count');
+    const kv = v('block_count') * 2 * v('attention.head_count_kv') * hd * 2;
+    seen.push(m.id);
+    if (kv !== m.kvPerToken || v('context_length') !== m.ctx) wrong.push(`${m.id}: ${kv} bytes per token, context ${v('context_length')}`);
+  }
+  check(MODELS.every((m) => m.kvPerToken > 0 && m.ctx > 0) && !wrong.length,
+    `every model has its KV cache per token and trained context, matching the file where it is fetched (${seen.join(', ') || 'none fetched'}${wrong.length ? `; wrong: ${wrong.join('; ')}` : ''})`);
 }
 
 // ---- where long text is cut for the tokenizer

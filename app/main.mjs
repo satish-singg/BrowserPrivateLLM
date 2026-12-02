@@ -132,6 +132,13 @@ function renderStored() {
     fill.style.width = `${(100 * m.total) / biggest}%`;
     track.append(fill);
     size.append(track, el('span', '', `${MiB(m.total)} MiB`));
+    // the memory it takes with the chosen context (its trained context at most): weights and fp16 KV cache
+    if (m.kvPerToken) {
+      const ctx = Math.min(+$('nCtx').value, m.ctx || Infinity);
+      const need = el('span', 'need', `needs about ${((m.total + m.kvPerToken * ctx) / 1e9).toFixed(1)} GB with a ${ctx / 1024}K context`);
+      need.title = 'Memory this model uses in the browser: its weights and the cache of the conversation';
+      size.append(need);
+    }
     const actions = el('div', 'actions');
     const b = el('button', 'primary');
     b.type = 'button';
@@ -467,6 +474,7 @@ document.querySelector('.options').classList.toggle('single', !LOCAL);
 
 // Devices that report 4 GB of memory or less start with the smallest context.
 if (navigator.deviceMemory && navigator.deviceMemory <= 4) $('nCtx').value = '4096';
+$('nCtx').addEventListener('change', () => renderStored());   // the cards' memory figures follow the context
 
 // start: the engine, then what is stored
 (async () => {

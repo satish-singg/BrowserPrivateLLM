@@ -1,6 +1,8 @@
 // models.mjs - the models the app offers to download, pinned as in config/models.json (file, revision,
 // size and SHA-256): a download is used only when its SHA-256 matches. tests/node/test_app_logic.mjs
-// checks that every entry matches its pin there.
+// checks that every entry matches its pin there. kvPerToken: bytes of fp16 KV cache per token of context
+// (layers x 2 x KV heads x head size x 2); ctx: the trained context. With the file's size they give the
+// memory the model needs at a context length, which the model cards show.
 export const MODELS = [
   {
     id: 'qwen3-0.6b-q4_k_m',
@@ -12,6 +14,8 @@ export const MODELS = [
     url: 'https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf',
     size: 396705472,
     sha256: 'ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a',
+    kvPerToken: 114688,
+    ctx: 40960,
   },
   {
     id: 'qwen3-0.6b-q8_0',
@@ -23,6 +27,8 @@ export const MODELS = [
     url: 'https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q8_0.gguf',
     size: 639447744,
     sha256: 'e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c',
+    kvPerToken: 114688,
+    ctx: 40960,
   },
   {
     id: 'smollm2-135m-q8_0',
@@ -34,6 +40,8 @@ export const MODELS = [
     url: 'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q8_0.gguf',
     size: 144811360,
     sha256: '5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83',
+    kvPerToken: 23040,
+    ctx: 8192,
   },
   {
     id: 'smollm2-360m-q8_0',
@@ -45,5 +53,33 @@ export const MODELS = [
     url: 'https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/7be6f65f1db715fe5dc5a4634c0d459b4eed42ec/SmolLM2-360M-Instruct-Q8_0.gguf',
     size: 386405280,
     sha256: 'c004ac34cce45e03e4452bca472535bc371fcb0d07ae560bba2c57ce4a284b7b',
+    kvPerToken: 40960,
+    ctx: 8192,
+  },
+  {
+    id: 'smollm2-1.7b-q4_k_m',
+    name: 'SmolLM2-1.7B-Instruct (Q4_K_M, 4-bit)',
+    family: 'SmolLM2-1.7B',
+    quant: 'Q4_K_M · 4-bit',
+    note: 'stronger answers; no thinking mode; slower',
+    licence: 'Apache-2.0',
+    url: 'https://huggingface.co/bartowski/SmolLM2-1.7B-Instruct-GGUF/resolve/1f03464768bfcc0319fc50da8ff5fb20b6417ba2/SmolLM2-1.7B-Instruct-Q4_K_M.gguf',
+    size: 1055609824,
+    sha256: '77665ea4815999596525c636fbeb56ba8b080b46ae85efef4f0d986a139834d7',
+    kvPerToken: 196608,
+    ctx: 8192,
+  },
+  {
+    id: 'qwen3-1.7b-q4_k_m',
+    name: 'Qwen3-1.7B (Q4_K_M, 4-bit)',
+    family: 'Qwen3-1.7B',
+    quant: 'Q4_K_M · 4-bit',
+    note: 'the strongest answers here, with thinking mode; slower',
+    licence: 'Apache-2.0',
+    url: 'https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead698dbd1f15126ef60b45a1e1933222/Qwen3-1.7B-Q4_K_M.gguf',
+    size: 1107409472,
+    sha256: 'b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897',
+    kvPerToken: 114688,
+    ctx: 40960,
   },
 ];

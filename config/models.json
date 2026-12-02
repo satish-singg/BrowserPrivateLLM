@@ -54,6 +54,44 @@
       ]
     },
     {
+      "id": "qwen3-1.7b-q8_0",
+      "enabled": true,
+      "role": "chat",
+      "family": "qwen3",
+      "licence": "Apache-2.0",
+      "provenance": "Quantised by Unsloth from Qwen/Qwen3-1.7B; downloaded unchanged.",
+      "upstream": "Qwen/Qwen3-1.7B@70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+      "tokenizer": "qwen3-tokenizer",
+      "files": [
+        {
+          "repo": "unsloth/Qwen3-1.7B-GGUF",
+          "revision": "d7f544eead698dbd1f15126ef60b45a1e1933222",
+          "path": "Qwen3-1.7B-Q8_0.gguf",
+          "size": 1834426944,
+          "sha256": "0becaa825564295d82e9af4d008bca5f8b7f5f73bf1c6a0b58f7c53ef26b47fd"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-1.7b-q4_k_m",
+      "enabled": true,
+      "role": "chat",
+      "family": "qwen3",
+      "licence": "Apache-2.0",
+      "provenance": "Quantised by Unsloth from Qwen/Qwen3-1.7B; downloaded unchanged.",
+      "upstream": "Qwen/Qwen3-1.7B@70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+      "tokenizer": "qwen3-tokenizer",
+      "files": [
+        {
+          "repo": "unsloth/Qwen3-1.7B-GGUF",
+          "revision": "d7f544eead698dbd1f15126ef60b45a1e1933222",
+          "path": "Qwen3-1.7B-Q4_K_M.gguf",
+          "size": 1107409472,
+          "sha256": "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897"
+        }
+      ]
+    },
+    {
       "id": "qwen3-tokenizer",
       "enabled": true,
       "role": "tokenizer",
@@ -105,6 +143,44 @@
           "path": "SmolLM2-360M-Instruct-Q8_0.gguf",
           "size": 386405280,
           "sha256": "c004ac34cce45e03e4452bca472535bc371fcb0d07ae560bba2c57ce4a284b7b"
+        }
+      ]
+    },
+    {
+      "id": "smollm2-1.7b-q8_0",
+      "enabled": true,
+      "role": "chat",
+      "family": "smollm2",
+      "licence": "Apache-2.0",
+      "provenance": "Quantised by bartowski from HuggingFaceTB/SmolLM2-1.7B-Instruct with llama.cpp; downloaded unchanged.",
+      "upstream": "HuggingFaceTB/SmolLM2-1.7B-Instruct@31b70e2e869a7173562077fd711b654946d38674",
+      "tokenizer": "smollm2-tokenizer",
+      "files": [
+        {
+          "repo": "bartowski/SmolLM2-1.7B-Instruct-GGUF",
+          "revision": "1f03464768bfcc0319fc50da8ff5fb20b6417ba2",
+          "path": "SmolLM2-1.7B-Instruct-Q8_0.gguf",
+          "size": 1820414944,
+          "sha256": "0c6e8955788b1253f418c354a4bdc4cf507b8cfe49c48bb10c7c58ae713cfa2a"
+        }
+      ]
+    },
+    {
+      "id": "smollm2-1.7b-q4_k_m",
+      "enabled": true,
+      "role": "chat",
+      "family": "smollm2",
+      "licence": "Apache-2.0",
+      "provenance": "Quantised by bartowski from HuggingFaceTB/SmolLM2-1.7B-Instruct with llama.cpp; downloaded unchanged.",
+      "upstream": "HuggingFaceTB/SmolLM2-1.7B-Instruct@31b70e2e869a7173562077fd711b654946d38674",
+      "tokenizer": "smollm2-tokenizer",
+      "files": [
+        {
+          "repo": "bartowski/SmolLM2-1.7B-Instruct-GGUF",
+          "revision": "1f03464768bfcc0319fc50da8ff5fb20b6417ba2",
+          "path": "SmolLM2-1.7B-Instruct-Q4_K_M.gguf",
+          "size": 1055609824,
+          "sha256": "77665ea4815999596525c636fbeb56ba8b080b46ae85efef4f0d986a139834d7"
         }
       ]
     },

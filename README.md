@@ -19,7 +19,7 @@ The first target model is Qwen3-0.6B. The kernels are C (`wasm_simd128.h` intrin
 
 - **WebAssembly engine.** The whole engine as one 115 KB module with a plain JavaScript host; in Node the scalar build reproduces the native engine bit for bit and the SIMD build passes the same gates against llama.cpp.
 
-- **Browser app.** A chat page that downloads Qwen3-0.6B (Q4_K_M or Q8_0) or SmolLM2-135M / 360M (Q8_0) once into the browser's private storage (resumable, SHA-256 checked) or reads a GGUF file you pick, and runs it in the tab with the WebAssembly engine ([docs/app.md](docs/app.md)). It runs the engine on several threads (at most 4) where the page is cross-origin isolated and the device has more than one core. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`); when they pass on `main`, the site is published at https://quantum-rishi.in on Cloudflare Pages (`.github/workflows/deploy.yml`).
+- **Browser app.** A chat page that downloads Qwen3-0.6B (Q4_K_M or Q8_0), Qwen3-1.7B (Q4_K_M), SmolLM2-135M / 360M (Q8_0) or SmolLM2-1.7B (Q4_K_M) once into the browser's private storage (resumable, SHA-256 checked) or reads a GGUF file you pick, and runs it in the tab with the WebAssembly engine ([docs/app.md](docs/app.md)). It runs the engine on several threads (at most 4) where the page is cross-origin isolated and the device has more than one core. Every push runs the tests in GitHub Actions (`.github/workflows/test.yml`); when they pass on `main`, the site is published at https://quantum-rishi.in on Cloudflare Pages (`.github/workflows/deploy.yml`).
 
 The phases are in [docs/roadmap.md](docs/roadmap.md).
 

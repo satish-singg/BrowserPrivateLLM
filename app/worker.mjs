@@ -87,7 +87,8 @@ async function stored(post) {
     let size = 0, verified = false;
     try { size = (await (await dir.getFileHandle(`${m.id}.gguf`)).getFile()).size; } catch { /* not there */ }
     try { verified = (await (await (await dir.getFileHandle(`${m.id}.verified`)).getFile()).text()) === m.sha256 && size === m.size; } catch { /* no marker */ }
-    out.push({ id: m.id, name: m.name, family: m.family, quant: m.quant, note: m.note, size, total: m.size, verified });
+    out.push({ id: m.id, name: m.name, family: m.family, quant: m.quant, note: m.note, size, total: m.size, verified,
+      kvPerToken: m.kvPerToken, ctx: m.ctx });
   }
   post({ type: 'stored', models: out });
 }
